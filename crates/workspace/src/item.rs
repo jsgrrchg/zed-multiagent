@@ -190,6 +190,10 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         None
     }
 
+    fn tab_indicator(&self, _cx: &App) -> Option<AnyElement> {
+        None
+    }
+
     /// Returns the tab tooltip text.
     ///
     /// Use this if you don't need to customize the tab tooltip content.
@@ -240,6 +244,17 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn can_split(&self) -> bool {
         false
     }
+
+    fn allows_pane_navigation_history(&self) -> bool {
+        true
+    }
+
+    /// Returns `true` when the item intends to consume the given drop on its
+    /// own surface, preventing pane-level split previews for that drag.
+    fn can_consume_drop(&self, _dropped: &dyn Any, _cx: &App) -> bool {
+        false
+    }
+
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -463,6 +478,7 @@ pub trait ItemHandle: 'static + Send {
     fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString;
     fn suggested_filename(&self, cx: &App) -> SharedString;
     fn tab_icon(&self, window: &Window, cx: &App) -> Option<Icon>;
+    fn tab_indicator(&self, cx: &App) -> Option<AnyElement>;
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString>;
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent>;
     fn telemetry_event_text(&self, cx: &App) -> Option<&'static str>;
@@ -484,6 +500,8 @@ pub trait ItemHandle: 'static + Send {
     fn buffer_kind(&self, cx: &App) -> ItemBufferKind;
     fn boxed_clone(&self) -> Box<dyn ItemHandle>;
     fn can_split(&self, cx: &App) -> bool;
+    fn allows_pane_navigation_history(&self, cx: &App) -> bool;
+    fn can_consume_drop(&self, dropped: &dyn Any, cx: &App) -> bool;
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -619,6 +637,10 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.read(cx).tab_icon(window, cx)
     }
 
+    fn tab_indicator(&self, cx: &App) -> Option<AnyElement> {
+        self.read(cx).tab_indicator(cx)
+    }
+
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
         self.read(cx).tab_tooltip_content(cx)
     }
@@ -714,6 +736,14 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn can_split(&self, cx: &App) -> bool {
         self.read(cx).can_split()
+    }
+
+    fn allows_pane_navigation_history(&self, cx: &App) -> bool {
+        self.read(cx).allows_pane_navigation_history()
+    }
+
+    fn can_consume_drop(&self, dropped: &dyn Any, cx: &App) -> bool {
+        self.read(cx).can_consume_drop(dropped, cx)
     }
 
     fn clone_on_split(
@@ -1422,6 +1452,7 @@ pub mod test {
         pub has_deleted_file: bool,
         pub project_items: Vec<Entity<TestProjectItem>>,
         pub nav_history: Option<ItemNavHistory>,
+        pub allows_pane_navigation_history: bool,
         pub tab_descriptions: Option<Vec<&'static str>>,
         pub tab_detail: Cell<Option<usize>>,
         serialize: Option<Box<dyn Fn() -> Option<Task<anyhow::Result<()>>>>>,
@@ -1504,6 +1535,7 @@ pub mod test {
                 project_items: Vec::new(),
                 buffer_kind: ItemBufferKind::Singleton,
                 nav_history: None,
+                allows_pane_navigation_history: true,
                 tab_descriptions: None,
                 tab_detail: Default::default(),
                 workspace_id: Default::default(),
@@ -1546,6 +1578,11 @@ pub mod test {
         pub fn with_project_items(mut self, items: &[Entity<TestProjectItem>]) -> Self {
             self.project_items.clear();
             self.project_items.extend(items.iter().cloned());
+            self
+        }
+
+        pub fn with_pane_navigation_history(mut self, allows_history: bool) -> Self {
+            self.allows_pane_navigation_history = allows_history;
             self
         }
 
@@ -1613,6 +1650,10 @@ pub mod test {
 
         fn telemetry_event_text(&self) -> Option<&'static str> {
             None
+        }
+
+        fn allows_pane_navigation_history(&self) -> bool {
+            self.allows_pane_navigation_history
         }
 
         fn tab_content(&self, params: TabContentParams, _window: &Window, _cx: &App) -> AnyElement {
@@ -1692,6 +1733,7 @@ pub mod test {
                     has_deleted_file: self.has_deleted_file,
                     project_items: self.project_items.clone(),
                     nav_history: None,
+                    allows_pane_navigation_history: self.allows_pane_navigation_history,
                     tab_descriptions: None,
                     tab_detail: Default::default(),
                     workspace_id: self.workspace_id,

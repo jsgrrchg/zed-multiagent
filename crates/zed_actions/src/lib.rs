@@ -515,6 +515,9 @@ pub mod assistant {
         [
             /// Toggles the agent panel.
             Toggle,
+            /// Focuses the active agent composer in the current surface.
+            #[action(deprecated_aliases = ["assistant::FocusComposer"])]
+            FocusComposer,
             #[action(deprecated_aliases = ["assistant::ToggleFocus"])]
             ToggleFocus
         ]

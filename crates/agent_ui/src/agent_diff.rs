@@ -1,6 +1,8 @@
+use crate::agent_panel::AgentType;
 use crate::{Keep, KeepAll, OpenAgentDiff, Reject, RejectAll};
 use acp_thread::{AcpThread, AcpThreadEvent};
 use action_log::{ActionLogTelemetry, LastRejectUndo};
+use agent_client_protocol as acp;
 use agent_settings::AgentSettings;
 use anyhow::Result;
 use buffer_diff::DiffHunkStatus;
@@ -14,8 +16,8 @@ use editor::{
 };
 
 use gpui::{
-    Action, AnyElement, App, AppContext, Empty, Entity, EventEmitter, FocusHandle, Focusable,
-    Global, SharedString, Subscription, Task, WeakEntity, Window, prelude::*,
+    Action, AnyElement, App, AppContext, Corner, Empty, Entity, EventEmitter, FocusHandle,
+    Focusable, Global, SharedString, Subscription, Task, WeakEntity, Window, prelude::*,
 };
 
 use language::{Buffer, Capability, OffsetRangeExt, Point};
@@ -27,8 +29,12 @@ use std::{
     collections::hash_map::Entry,
     ops::Range,
     sync::Arc,
+    time::Instant,
 };
-use ui::{CommonAnimationExt, IconButtonShape, KeyBinding, Tooltip, prelude::*, vertical_divider};
+use ui::{
+    Chip, CommonAnimationExt, ContextMenu, IconButtonShape, KeyBinding, PopoverMenu, Tooltip,
+    prelude::*, vertical_divider,
+};
 use util::ResultExt;
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -96,8 +102,10 @@ impl AgentDiffPane {
                 Editor::for_multibuffer(multibuffer.clone(), Some(project.clone()), window, cx);
             editor.disable_inline_diagnostics();
             editor.set_expand_all_diff_hunks(cx);
-            editor
-                .set_render_diff_hunk_controls(diff_hunk_controls(&thread, workspace.clone()), cx);
+            editor.set_render_diff_hunk_controls(
+                pane_diff_hunk_controls(&thread, workspace.clone()),
+                cx,
+            );
             editor.register_addon(AgentDiffAddon);
             editor
         });
@@ -706,7 +714,7 @@ impl Render for AgentDiffPane {
     }
 }
 
-fn diff_hunk_controls(
+fn pane_diff_hunk_controls(
     thread: &Entity<AcpThread>,
     workspace: WeakEntity<Workspace>,
 ) -> editor::RenderDiffHunkControlsFn {
@@ -714,21 +722,139 @@ fn diff_hunk_controls(
 
     Arc::new(
         move |row, status, hunk_range, is_created_file, line_height, editor, _, cx| {
-            {
-                render_diff_hunk_controls(
-                    row,
-                    status,
-                    hunk_range,
-                    is_created_file,
-                    line_height,
-                    &thread,
-                    editor,
-                    workspace.clone(),
-                    cx,
-                )
-            }
+            render_thread_diff_hunk_controls(
+                row,
+                status,
+                hunk_range,
+                is_created_file,
+                line_height,
+                &thread,
+                editor,
+                workspace.clone(),
+                cx,
+            )
         },
     )
+}
+
+fn inline_diff_hunk_controls(
+    reviewing_editor: WeakEntity<Editor>,
+    workspace: WeakEntity<Workspace>,
+) -> editor::RenderDiffHunkControlsFn {
+    Arc::new(
+        move |row, status, hunk_range, is_created_file, line_height, editor, _, cx| {
+            let review_state = AgentDiff::global(cx)
+                .read(cx)
+                .reviewing_editors
+                .get(&reviewing_editor)
+                .cloned();
+            let Some(review_state) = review_state else {
+                return Empty.into_any_element();
+            };
+            let Some(source) = review_state.selected_source().cloned() else {
+                return Empty.into_any_element();
+            };
+
+            render_diff_hunk_controls(
+                row,
+                status,
+                hunk_range,
+                is_created_file,
+                line_height,
+                source,
+                editor,
+                workspace.clone(),
+                cx,
+            )
+        },
+    )
+}
+
+const MAX_INLINE_SOURCE_LABEL_CHARS: usize = 28;
+const DEFAULT_THREAD_TITLE: &str = "New Thread";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AgentThreadKey {
+    pub(crate) agent_type: AgentType,
+    pub(crate) session_id: acp::SessionId,
+}
+
+#[derive(Clone)]
+struct ReviewSource {
+    key: AgentThreadKey,
+    thread: WeakEntity<AcpThread>,
+    diff: Entity<buffer_diff::BufferDiff>,
+    agent_name: SharedString,
+    title: SharedString,
+}
+
+#[derive(Clone)]
+struct InlineReviewState {
+    selected_source_ix: usize,
+    sources: Vec<ReviewSource>,
+}
+
+impl InlineReviewState {
+    fn selected_source(&self) -> Option<&ReviewSource> {
+        self.sources.get(self.selected_source_ix)
+    }
+
+    fn selected_source_key(&self) -> Option<&AgentThreadKey> {
+        Some(&self.selected_source()?.key)
+    }
+}
+
+fn session_suffix(session_id: &acp::SessionId) -> String {
+    let value = session_id.0.as_ref();
+    let suffix = value
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<String>();
+
+    if suffix.is_empty() {
+        value.to_string()
+    } else {
+        suffix
+    }
+}
+
+fn has_meaningful_thread_title(title: &SharedString) -> bool {
+    !title.is_empty() && title.as_ref() != DEFAULT_THREAD_TITLE
+}
+
+fn inline_source_display_label(label: SharedString) -> SharedString {
+    let label = label.to_string();
+    let char_count = label.chars().count();
+
+    if char_count <= MAX_INLINE_SOURCE_LABEL_CHARS {
+        return label.into();
+    }
+
+    let truncated = label
+        .chars()
+        .take(MAX_INLINE_SOURCE_LABEL_CHARS.saturating_sub(3))
+        .collect::<String>();
+    format!("{truncated}...").into()
+}
+
+fn review_source_label(source: &ReviewSource) -> SharedString {
+    review_source_label_parts(&source.agent_name, &source.title, &source.key.session_id)
+}
+
+fn review_source_label_parts(
+    agent_name: &SharedString,
+    title: &SharedString,
+    session_id: &acp::SessionId,
+) -> SharedString {
+    if has_meaningful_thread_title(title) {
+        format!("{agent_name}: {title}").into()
+    } else {
+        format!("{agent_name} ({})", session_suffix(session_id)).into()
+    }
 }
 
 fn render_diff_hunk_controls(
@@ -737,13 +863,15 @@ fn render_diff_hunk_controls(
     hunk_range: Range<editor::Anchor>,
     is_created_file: bool,
     line_height: Pixels,
-    thread: &Entity<AcpThread>,
+    source: ReviewSource,
     editor: &Entity<Editor>,
     workspace: WeakEntity<Workspace>,
     cx: &mut App,
 ) -> AnyElement {
     let editor = editor.clone();
-
+    let Some(thread) = source.thread.upgrade() else {
+        return Empty.into_any_element();
+    };
     h_flex()
         .h(line_height)
         .mr_0p5()
@@ -758,7 +886,7 @@ fn render_diff_hunk_controls(
         .gap_1()
         .block_mouse_except_scroll()
         .shadow_md()
-        .children(vec![
+        .child(
             Button::new(("reject", row as u64), "Reject")
                 .disabled(is_created_file)
                 .key_binding(
@@ -783,6 +911,8 @@ fn render_diff_hunk_controls(
                         })
                     }
                 }),
+        )
+        .child(
             Button::new(("keep", row as u64), "Keep")
                 .key_binding(
                     KeyBinding::for_action_in(&Keep, &editor.read(cx).focus_handle(cx), cx)
@@ -805,7 +935,7 @@ fn render_diff_hunk_controls(
                         });
                     }
                 }),
-        ])
+        )
         .when(
             !editor.read(cx).buffer().read(cx).all_diff_hunks_expanded(),
             |el| {
@@ -879,6 +1009,128 @@ fn render_diff_hunk_controls(
             },
         )
         .into_any_element()
+}
+
+fn render_thread_diff_hunk_controls(
+    row: u32,
+    status: &DiffHunkStatus,
+    hunk_range: Range<editor::Anchor>,
+    is_created_file: bool,
+    line_height: Pixels,
+    thread: &Entity<AcpThread>,
+    editor: &Entity<Editor>,
+    workspace: WeakEntity<Workspace>,
+    cx: &mut App,
+) -> AnyElement {
+    let Some(diff) = thread
+        .read(cx)
+        .action_log()
+        .read(cx)
+        .changed_buffers(cx)
+        .values()
+        .next()
+        .cloned()
+    else {
+        return Empty.into_any_element();
+    };
+
+    render_diff_hunk_controls(
+        row,
+        status,
+        hunk_range,
+        is_created_file,
+        line_height,
+        ReviewSource {
+            key: AgentThreadKey {
+                agent_type: AgentType::NativeAgent,
+                session_id: thread.read(cx).session_id().clone(),
+            },
+            thread: thread.downgrade(),
+            diff,
+            agent_name: thread.read(cx).connection().display_name(),
+            title: thread.read(cx).title(),
+        },
+        editor,
+        workspace,
+        cx,
+    )
+}
+
+fn render_review_source_selector_button(
+    button_id: impl Into<ElementId>,
+    source_count: usize,
+) -> Button {
+    Button::new(button_id, format!("{source_count} agents"))
+        .icon(IconName::ChevronDown)
+        .icon_size(IconSize::Small)
+        .icon_color(Color::Muted)
+}
+
+fn render_review_source_controls(editor: WeakEntity<Editor>, cx: &mut App) -> Option<AnyElement> {
+    let review_state = AgentDiff::global(cx)
+        .read(cx)
+        .reviewing_editors
+        .get(&editor)
+        .cloned()?;
+    let selected_source = review_state.selected_source()?.clone();
+    let source_count = review_state.sources.len();
+    let editor_id = editor.upgrade()?.entity_id();
+    let label = inline_source_display_label(review_source_label(&selected_source));
+
+    Some(
+        h_flex()
+            .gap_0p5()
+            .child(Chip::new(label).label_color(Color::Muted))
+            .when(source_count > 1, |el| {
+                el.child(render_review_source_selector(
+                    ("review-source-selector", editor_id),
+                    ("review-source-selector-trigger", editor_id),
+                    source_count,
+                    editor.clone(),
+                ))
+            })
+            .into_any_element(),
+    )
+}
+
+fn render_review_source_selector(
+    selector_id: impl Into<ElementId>,
+    button_id: impl Into<ElementId>,
+    source_count: usize,
+    editor: WeakEntity<Editor>,
+) -> impl IntoElement {
+    PopoverMenu::new(selector_id)
+        .anchor(Corner::TopLeft)
+        .trigger(render_review_source_selector_button(
+            button_id,
+            source_count,
+        ))
+        .menu(move |window, cx| {
+            let review_state = AgentDiff::global(cx)
+                .read(cx)
+                .reviewing_editors
+                .get(&editor)
+                .cloned()?;
+            let editor = editor.clone();
+
+            Some(ContextMenu::build(
+                window,
+                cx,
+                move |mut menu, _window, _cx| {
+                    for review_source in &review_state.sources {
+                        let editor = editor.clone();
+                        let key = review_source.key.clone();
+                        let label = review_source_label(review_source);
+                        menu = menu.entry(label, None, move |_window, cx| {
+                            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                                agent_diff.select_review_source(&editor, &key, cx);
+                            });
+                        });
+                    }
+                    menu
+                },
+            ))
+        })
 }
 
 struct AgentDiffAddon;
@@ -1081,6 +1333,9 @@ impl Render for AgentDiffToolbar {
                             )
                             .into_any_element(),
                         vertical_divider().into_any_element(),
+                        render_review_source_controls(editor.downgrade(), cx)
+                            .unwrap_or_else(|| Empty.into_any_element()),
+                        vertical_divider().into_any_element(),
                         h_flex()
                             .gap_0p5()
                             .child(
@@ -1208,8 +1463,8 @@ impl Render for AgentDiffToolbar {
 
 #[derive(Default)]
 pub struct AgentDiff {
-    reviewing_editors: HashMap<WeakEntity<Editor>, EditorState>,
-    workspace_threads: HashMap<WeakEntity<Workspace>, WorkspaceThread>,
+    reviewing_editors: HashMap<WeakEntity<Editor>, InlineReviewState>,
+    workspace_threads: HashMap<WeakEntity<Workspace>, WorkspaceThreads>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1218,12 +1473,25 @@ pub enum EditorState {
     Reviewing,
 }
 
-struct WorkspaceThread {
-    thread: WeakEntity<AcpThread>,
-    _thread_subscriptions: (Subscription, Subscription),
+struct WorkspaceThreads {
+    active_thread: Option<TrackedThreadRef>,
+    tracked_threads: Vec<TrackedThread>,
     singleton_editors: HashMap<WeakEntity<Buffer>, HashMap<WeakEntity<Editor>, Subscription>>,
+    dirty_buffers: HashSet<WeakEntity<Buffer>>,
     _settings_subscription: Subscription,
     _workspace_subscription: Option<Subscription>,
+}
+
+struct TrackedThread {
+    key: AgentThreadKey,
+    thread: WeakEntity<AcpThread>,
+    last_activity: Instant,
+    _thread_subscriptions: (Subscription, Subscription),
+}
+
+#[derive(Clone)]
+struct TrackedThreadRef {
+    key: AgentThreadKey,
 }
 
 struct AgentDiffGlobal(Entity<AgentDiff>);
@@ -1242,29 +1510,92 @@ impl AgentDiff {
             })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn global_for_test(cx: &mut App) -> Entity<Self> {
+        Self::global(cx)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
     pub fn set_active_thread(
         workspace: &WeakEntity<Workspace>,
+        agent_type: AgentType,
         thread: Entity<AcpThread>,
         window: &mut Window,
         cx: &mut App,
     ) {
+        Self::sync_workspace_threads(
+            workspace,
+            vec![(agent_type.clone(), thread.clone())],
+            Some((agent_type, thread)),
+            window,
+            cx,
+        );
+    }
+
+    pub fn sync_workspace_threads(
+        workspace: &WeakEntity<Workspace>,
+        threads: Vec<(AgentType, Entity<AcpThread>)>,
+        active_thread: Option<(AgentType, Entity<AcpThread>)>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         Self::global(cx).update(cx, |this, cx| {
-            this.register_active_thread_impl(workspace, thread, window, cx);
+            this.sync_workspace_threads_impl(workspace, threads, active_thread, window, cx);
         });
     }
 
-    fn register_active_thread_impl(
-        &mut self,
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn active_thread_session_id_for_workspace(
         workspace: &WeakEntity<Workspace>,
+        cx: &mut App,
+    ) -> Option<agent_client_protocol::SessionId> {
+        Self::global(cx)
+            .read(cx)
+            .workspace_threads
+            .get(workspace)
+            .and_then(|workspace_thread| {
+                workspace_thread
+                    .active_thread
+                    .as_ref()?
+                    .key
+                    .session_id
+                    .clone()
+                    .into()
+            })
+    }
+
+    fn subscribe_thread(
+        workspace: &WeakEntity<Workspace>,
+        agent_type: AgentType,
         thread: Entity<AcpThread>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> TrackedThread {
         let action_log = thread.read(cx).action_log().clone();
+        let key = AgentThreadKey {
+            agent_type,
+            session_id: thread.read(cx).session_id().clone(),
+        };
 
         let action_log_subscription = cx.observe_in(&action_log, window, {
             let workspace = workspace.clone();
-            move |this, _action_log, window, cx| {
+            let key = key.clone();
+            move |this, action_log, window, cx| {
+                if let Some(workspace_threads) = this.workspace_threads.get_mut(&workspace) {
+                    if let Some(tracked) = workspace_threads
+                        .tracked_threads
+                        .iter_mut()
+                        .find(|t| t.key == key)
+                    {
+                        tracked.last_activity = Instant::now();
+                    }
+                    for (buffer, _) in action_log.read(cx).changed_buffers(cx) {
+                        workspace_threads.dirty_buffers.insert(buffer.downgrade());
+                    }
+                }
                 this.update_reviewing_editors(&workspace, window, cx);
             }
         });
@@ -1276,47 +1607,139 @@ impl AgentDiff {
             }
         });
 
-        if let Some(workspace_thread) = self.workspace_threads.get_mut(workspace) {
-            // replace thread and action log subscription, but keep editors
-            workspace_thread.thread = thread.downgrade();
-            workspace_thread._thread_subscriptions = (action_log_subscription, thread_subscription);
-            self.update_reviewing_editors(workspace, window, cx);
+        TrackedThread {
+            key,
+            thread: thread.downgrade(),
+            last_activity: Instant::now(),
+            _thread_subscriptions: (action_log_subscription, thread_subscription),
+        }
+    }
+
+    fn sync_workspace_threads_impl(
+        &mut self,
+        workspace: &WeakEntity<Workspace>,
+        threads: Vec<(AgentType, Entity<AcpThread>)>,
+        active_thread: Option<(AgentType, Entity<AcpThread>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if threads.is_empty() {
+            self.clear_reviewing_editors_for_workspace(workspace, cx);
+            self.workspace_threads.remove(workspace);
+            cx.notify();
             return;
         }
 
-        let settings_subscription = cx.observe_global_in::<SettingsStore>(window, {
-            let workspace = workspace.clone();
-            let mut was_active = AgentSettings::get_global(cx).single_file_review;
-            move |this, window, cx| {
-                let is_active = AgentSettings::get_global(cx).single_file_review;
-                if was_active != is_active {
-                    was_active = is_active;
-                    this.update_reviewing_editors(&workspace, window, cx);
+        if !self.workspace_threads.contains_key(workspace) {
+            let settings_subscription = cx.observe_global_in::<SettingsStore>(window, {
+                let workspace = workspace.clone();
+                let mut was_active = AgentSettings::get_global(cx).single_file_review;
+                move |this, window, cx| {
+                    let is_active = AgentSettings::get_global(cx).single_file_review;
+                    if was_active != is_active {
+                        was_active = is_active;
+                        this.update_reviewing_editors(&workspace, window, cx);
+                    }
                 }
+            });
+
+            let workspace_subscription = workspace
+                .upgrade()
+                .map(|workspace| cx.subscribe_in(&workspace, window, Self::handle_workspace_event));
+
+            self.workspace_threads.insert(
+                workspace.clone(),
+                WorkspaceThreads {
+                    active_thread: None,
+                    tracked_threads: Vec::new(),
+                    singleton_editors: HashMap::default(),
+                    dirty_buffers: HashSet::default(),
+                    _settings_subscription: settings_subscription,
+                    _workspace_subscription: workspace_subscription,
+                },
+            );
+
+            let workspace = workspace.clone();
+            cx.defer_in(window, move |this, window, cx| {
+                if let Some(workspace) = workspace.upgrade() {
+                    this.register_workspace(workspace, window, cx);
+                }
+            });
+        }
+
+        let Some(workspace_threads) = self.workspace_threads.get_mut(workspace) else {
+            return;
+        };
+
+        let mut existing_threads = std::mem::take(&mut workspace_threads.tracked_threads)
+            .into_iter()
+            .map(|thread| (thread.key.clone(), thread))
+            .collect::<HashMap<_, _>>();
+
+        let mut seen_sessions = HashSet::default();
+        let mut tracked_threads = Vec::new();
+
+        for (agent_type, thread) in threads {
+            let key = AgentThreadKey {
+                agent_type: agent_type.clone(),
+                session_id: thread.read(cx).session_id().clone(),
+            };
+            if !seen_sessions.insert(key.clone()) {
+                continue;
             }
-        });
 
-        let workspace_subscription = workspace
-            .upgrade()
-            .map(|workspace| cx.subscribe_in(&workspace, window, Self::handle_workspace_event));
-
-        self.workspace_threads.insert(
-            workspace.clone(),
-            WorkspaceThread {
-                thread: thread.downgrade(),
-                _thread_subscriptions: (action_log_subscription, thread_subscription),
-                singleton_editors: HashMap::default(),
-                _settings_subscription: settings_subscription,
-                _workspace_subscription: workspace_subscription,
-            },
-        );
-
-        let workspace = workspace.clone();
-        cx.defer_in(window, move |this, window, cx| {
-            if let Some(workspace) = workspace.upgrade() {
-                this.register_workspace(workspace, window, cx);
+            if let Some(existing_thread) = existing_threads.remove(&key) {
+                tracked_threads.push(existing_thread);
+            } else {
+                tracked_threads.push(Self::subscribe_thread(
+                    workspace, agent_type, thread, window, cx,
+                ));
             }
-        });
+        }
+
+        workspace_threads.active_thread =
+            active_thread.map(|(agent_type, thread)| TrackedThreadRef {
+                key: AgentThreadKey {
+                    agent_type,
+                    session_id: thread.read(cx).session_id().clone(),
+                },
+            });
+        workspace_threads.tracked_threads = tracked_threads;
+
+        self.update_reviewing_editors(workspace, window, cx);
+    }
+
+    fn clear_reviewing_editors_for_workspace(
+        &mut self,
+        workspace: &WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let editors_to_clear = self
+            .reviewing_editors
+            .keys()
+            .filter(|editor| {
+                editor
+                    .read_with(cx, |editor, _cx| editor.workspace())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|editor_workspace| {
+                        editor_workspace.entity_id() == workspace.entity_id()
+                    })
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+
+        let cleared_any = !editors_to_clear.is_empty();
+
+        for editor in editors_to_clear {
+            self.clear_reviewing_editor(&editor, cx);
+        }
+
+        if cleared_any {
+            cx.notify();
+        }
+
+        cleared_any
     }
 
     fn register_workspace(
@@ -1376,6 +1799,23 @@ impl AgentDiff {
         });
     }
 
+    fn touch_tracked_thread(
+        &mut self,
+        workspace: &WeakEntity<Workspace>,
+        thread: &Entity<AcpThread>,
+    ) {
+        let weak_thread = thread.downgrade();
+        if let Some(workspace_threads) = self.workspace_threads.get_mut(workspace) {
+            if let Some(tracked) = workspace_threads
+                .tracked_threads
+                .iter_mut()
+                .find(|t| t.thread == weak_thread)
+            {
+                tracked.last_activity = Instant::now();
+            }
+        }
+    }
+
     fn handle_acp_thread_event(
         &mut self,
         workspace: &WeakEntity<Workspace>,
@@ -1392,6 +1832,7 @@ impl AgentDiff {
                     .last()
                     .is_some_and(|entry| entry.diffs().next().is_some())
                 {
+                    self.touch_tracked_thread(workspace, thread);
                     self.update_reviewing_editors(workspace, window, cx);
                 }
             }
@@ -1402,6 +1843,7 @@ impl AgentDiff {
                     .get(*ix)
                     .is_some_and(|entry| entry.diffs().next().is_some())
                 {
+                    self.touch_tracked_thread(workspace, thread);
                     self.update_reviewing_editors(workspace, window, cx);
                 }
             }
@@ -1411,8 +1853,11 @@ impl AgentDiff {
             AcpThreadEvent::Error | AcpThreadEvent::LoadError(_) | AcpThreadEvent::Refusal => {
                 self.update_reviewing_editors(workspace, window, cx);
             }
-            AcpThreadEvent::TitleUpdated
-            | AcpThreadEvent::TokenUsageUpdated
+            AcpThreadEvent::TitleUpdated => {
+                self.update_reviewing_editors(workspace, window, cx);
+            }
+            AcpThreadEvent::TokenUsageUpdated
+            | AcpThreadEvent::StatusChanged
             | AcpThreadEvent::SubagentSpawned(_)
             | AcpThreadEvent::EntriesRemoved(_)
             | AcpThreadEvent::ToolAuthorizationRequested(_)
@@ -1501,37 +1946,86 @@ impl AgentDiff {
         cx: &mut Context<Self>,
     ) {
         if !AgentSettings::get_global(cx).single_file_review {
-            for (editor, _) in self.reviewing_editors.drain() {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.end_temporary_diff_override(cx);
-                        editor.unregister_addon::<EditorAgentDiffAddon>();
-                    })
-                    .ok();
-            }
+            self.clear_reviewing_editors_for_workspace(workspace, cx);
             return;
         }
 
-        let Some(workspace_thread) = self.workspace_threads.get_mut(workspace) else {
+        // Drain dirty buffers for incremental update.
+        // Non-empty: only recalculate editors for dirty buffers.
+        // Empty: full recalculation for all editors.
+        let dirty_buffers = self
+            .workspace_threads
+            .get_mut(workspace)
+            .map(|wt| std::mem::take(&mut wt.dirty_buffers))
+            .unwrap_or_default();
+        let is_incremental = !dirty_buffers.is_empty();
+
+        let Some(workspace_thread) = self.workspace_threads.get(workspace) else {
             return;
         };
 
-        let Some(thread) = workspace_thread.thread.upgrade() else {
-            return;
-        };
+        let active_thread_key = workspace_thread
+            .active_thread
+            .as_ref()
+            .map(|thread| thread.key.clone());
 
-        let action_log = thread.read(cx).action_log();
-        let changed_buffers = action_log.read(cx).changed_buffers(cx);
+        let mut changed_buffers: HashMap<WeakEntity<Buffer>, Vec<ReviewSource>> =
+            HashMap::default();
+
+        // Active thread first, then background threads sorted by most recent activity.
+        let mut background: Vec<&TrackedThread> = workspace_thread
+            .tracked_threads
+            .iter()
+            .filter(|t| Some(&t.key) != active_thread_key.as_ref())
+            .collect();
+        background.sort_by(|a, b| b.last_activity.cmp(&a.last_activity));
+
+        let ordered_threads: Vec<&TrackedThread> = workspace_thread
+            .tracked_threads
+            .iter()
+            .filter(|t| Some(&t.key) == active_thread_key.as_ref())
+            .chain(background)
+            .collect();
+
+        for tracked_thread in ordered_threads {
+            let Some(thread) = tracked_thread.thread.upgrade() else {
+                continue;
+            };
+            let agent_name = thread.read(cx).connection().display_name();
+            let title = thread.read(cx).title();
+
+            for (buffer, diff_handle) in thread.read(cx).action_log().read(cx).changed_buffers(cx) {
+                if buffer.read(cx).file().is_none() {
+                    continue;
+                }
+
+                let weak_buffer = buffer.downgrade();
+                if is_incremental && !dirty_buffers.contains(&weak_buffer) {
+                    continue;
+                }
+
+                let review_sources = changed_buffers.entry(weak_buffer).or_default();
+                if review_sources
+                    .iter()
+                    .any(|review_source| review_source.key == tracked_thread.key)
+                {
+                    continue;
+                }
+
+                review_sources.push(ReviewSource {
+                    key: tracked_thread.key.clone(),
+                    thread: thread.downgrade(),
+                    diff: diff_handle,
+                    agent_name: agent_name.clone(),
+                    title: title.clone(),
+                });
+            }
+        }
 
         let mut unaffected = self.reviewing_editors.clone();
 
-        for (buffer, diff_handle) in changed_buffers {
-            if buffer.read(cx).file().is_none() {
-                continue;
-            }
-
-            let Some(buffer_editors) = workspace_thread.singleton_editors.get(&buffer.downgrade())
-            else {
+        for (buffer, sources) in changed_buffers {
+            let Some(buffer_editors) = workspace_thread.singleton_editors.get(&buffer) else {
                 continue;
             };
 
@@ -1540,35 +2034,41 @@ impl AgentDiff {
                     continue;
                 };
 
-                let multibuffer = editor.read(cx).buffer().clone();
-                multibuffer.update(cx, |multibuffer, cx| {
-                    multibuffer.add_diff(diff_handle.clone(), cx);
-                });
+                let previous_state = self.reviewing_editors.get(weak_editor).cloned();
+                let selected_source_ix = previous_state
+                    .as_ref()
+                    .and_then(|state| state.selected_source_key())
+                    .and_then(|selected_key| {
+                        sources
+                            .iter()
+                            .position(|source| &source.key == selected_key)
+                    })
+                    .unwrap_or(0);
+                let review_state = InlineReviewState {
+                    selected_source_ix,
+                    sources: sources.clone(),
+                };
+                let Some(selected_source) = review_state.selected_source().cloned() else {
+                    continue;
+                };
 
-                let reviewing_state = EditorState::Reviewing;
+                self.reviewing_editors
+                    .insert(weak_editor.clone(), review_state);
+                unaffected.remove(weak_editor);
 
-                let previous_state = self
-                    .reviewing_editors
-                    .insert(weak_editor.clone(), reviewing_state.clone());
-
-                if previous_state.is_none() {
-                    editor.update(cx, |editor, cx| {
+                let is_new_editor = previous_state.is_none();
+                editor.update(cx, |editor, cx| {
+                    if is_new_editor {
                         editor.start_temporary_diff_override();
-                        editor.set_render_diff_hunk_controls(
-                            diff_hunk_controls(&thread, workspace.clone()),
-                            cx,
-                        );
                         editor.set_expand_all_diff_hunks(cx);
                         editor.register_addon(EditorAgentDiffAddon);
-                    });
-                } else {
-                    unaffected.remove(weak_editor);
-                }
+                    }
+                });
+                self.apply_inline_review_source(&editor, &selected_source, workspace.clone(), cx);
 
-                if reviewing_state == EditorState::Reviewing
-                    && previous_state != Some(reviewing_state)
-                {
+                if is_new_editor {
                     // Jump to first hunk when we enter review mode
+                    let multibuffer = editor.read(cx).buffer().clone();
                     editor.update(cx, |editor, cx| {
                         let snapshot = multibuffer.read(cx).snapshot(cx);
                         if let Some(first_hunk) = snapshot.diff_hunks().next() {
@@ -1588,38 +2088,177 @@ impl AgentDiff {
             }
         }
 
-        // Remove editors from this workspace that are no longer under review
-        for (editor, _) in unaffected {
-            // Note: We could avoid this check by storing `reviewing_editors` by Workspace,
-            // but that would add another lookup in `AgentDiff::editor_state`
-            // which gets called much more frequently.
-            let in_workspace = editor
-                .read_with(cx, |editor, _cx| editor.workspace())
-                .ok()
-                .flatten()
-                .is_some_and(|editor_workspace| {
-                    editor_workspace.entity_id() == workspace.entity_id()
-                });
+        // Remove editors from this workspace that are no longer under review.
+        // Skip cleanup during incremental updates since we only processed a
+        // subset of buffers — unprocessed editors are still valid.
+        if !is_incremental {
+            for (editor, _) in unaffected {
+                // Note: We could avoid this check by storing `reviewing_editors` by Workspace,
+                // but that would add another lookup in `AgentDiff::editor_state`
+                // which gets called much more frequently.
+                let in_workspace = editor
+                    .read_with(cx, |editor, _cx| editor.workspace())
+                    .ok()
+                    .flatten()
+                    .is_some_and(|editor_workspace| {
+                        editor_workspace.entity_id() == workspace.entity_id()
+                    });
 
-            if in_workspace {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.end_temporary_diff_override(cx);
-                        editor.unregister_addon::<EditorAgentDiffAddon>();
-                    })
-                    .ok();
-                self.reviewing_editors.remove(&editor);
+                if in_workspace {
+                    self.clear_reviewing_editor(&editor, cx);
+                }
             }
         }
 
         cx.notify();
     }
 
+    fn clear_reviewing_editor(&mut self, editor: &WeakEntity<Editor>, cx: &mut Context<Self>) {
+        editor
+            .update(cx, |editor, cx| {
+                editor.end_temporary_diff_override(cx);
+                editor.unregister_addon::<EditorAgentDiffAddon>();
+            })
+            .ok();
+        self.reviewing_editors.remove(editor);
+    }
+
+    fn apply_inline_review_source(
+        &self,
+        editor: &Entity<Editor>,
+        source: &ReviewSource,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let multibuffer = editor.read(cx).buffer().clone();
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.add_diff(source.diff.clone(), cx);
+        });
+
+        let weak_editor = editor.downgrade();
+        editor.update(cx, |editor, cx| {
+            editor.start_temporary_diff_override();
+            editor.set_render_diff_hunk_controls(
+                inline_diff_hunk_controls(weak_editor, workspace.clone()),
+                cx,
+            );
+        });
+    }
+
     fn editor_state(&self, editor: &WeakEntity<Editor>) -> EditorState {
+        if self.reviewing_editors.contains_key(editor) {
+            EditorState::Reviewing
+        } else {
+            EditorState::Idle
+        }
+    }
+
+    fn selected_review_source(&self, editor: &WeakEntity<Editor>) -> Option<ReviewSource> {
         self.reviewing_editors
-            .get(editor)
+            .get(editor)?
+            .selected_source()
             .cloned()
-            .unwrap_or(EditorState::Idle)
+    }
+
+    fn selected_review_thread(&self, editor: &WeakEntity<Editor>) -> Option<Entity<AcpThread>> {
+        self.selected_review_source(editor)?.thread.upgrade()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn selected_review_thread_for_editor(
+        &self,
+        editor: &WeakEntity<Editor>,
+    ) -> Option<Entity<AcpThread>> {
+        self.selected_review_thread(editor)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn select_review_source_for_editor(
+        &mut self,
+        editor: &WeakEntity<Editor>,
+        key: &AgentThreadKey,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_review_source(editor, key, cx);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn tracked_thread_keys_for_workspace(
+        &self,
+        workspace: &WeakEntity<Workspace>,
+    ) -> Vec<AgentThreadKey> {
+        self.workspace_threads
+            .get(workspace)
+            .map(|workspace_threads| {
+                workspace_threads
+                    .tracked_threads
+                    .iter()
+                    .map(|tracked_thread| tracked_thread.key.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(dead_code)]
+    pub fn active_thread_key_for_workspace(
+        &self,
+        workspace: &WeakEntity<Workspace>,
+    ) -> Option<AgentThreadKey> {
+        self.workspace_threads
+            .get(workspace)
+            .and_then(|workspace_threads| workspace_threads.active_thread.clone())
+            .map(|tracked_thread| tracked_thread.key)
+    }
+
+    fn select_review_source(
+        &mut self,
+        editor: &WeakEntity<Editor>,
+        key: &AgentThreadKey,
+        cx: &mut Context<Self>,
+    ) {
+        let selected_source = {
+            let Some(review_state) = self.reviewing_editors.get_mut(editor) else {
+                return;
+            };
+            let Some(selected_source_ix) = review_state
+                .sources
+                .iter()
+                .position(|source| &source.key == key)
+            else {
+                return;
+            };
+
+            if selected_source_ix == review_state.selected_source_ix {
+                return;
+            }
+
+            review_state.selected_source_ix = selected_source_ix;
+            review_state.selected_source().cloned()
+        };
+
+        let Some(selected_source) = selected_source else {
+            return;
+        };
+        let Some(editor_entity) = editor.upgrade() else {
+            self.reviewing_editors.remove(editor);
+            return;
+        };
+        let Some(workspace) = editor_entity.read(cx).workspace() else {
+            self.reviewing_editors.remove(editor);
+            return;
+        };
+
+        self.apply_inline_review_source(
+            &editor_entity,
+            &selected_source,
+            workspace.downgrade(),
+            cx,
+        );
+        cx.notify();
     }
 
     fn deploy_pane_from_editor(&self, editor: &Entity<Editor>, window: &mut Window, cx: &mut App) {
@@ -1627,13 +2266,7 @@ impl AgentDiff {
             return;
         };
 
-        let Some(WorkspaceThread { thread, .. }) =
-            self.workspace_threads.get(&workspace.downgrade())
-        else {
-            return;
-        };
-
-        let Some(thread) = thread.upgrade() else {
+        let Some(thread) = self.selected_review_thread(&editor.downgrade()) else {
             return;
         };
 
@@ -1743,10 +2376,7 @@ impl AgentDiff {
             return None;
         }
 
-        let WorkspaceThread { thread, .. } =
-            self.workspace_threads.get(&workspace.weak_handle())?;
-
-        let thread = thread.upgrade()?;
+        let thread = self.selected_review_thread(&editor.downgrade())?;
 
         let review_result = review(&editor, &thread, &workspace.weak_handle(), window, cx);
 
@@ -1806,9 +2436,1833 @@ mod tests {
     use util::path;
     use workspace::MultiWorkspace;
 
+    trait AppUpdateExt {
+        fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R;
+    }
+
+    impl AppUpdateExt for TestAppContext {
+        fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+            self.update(update)
+        }
+    }
+
+    impl AppUpdateExt for VisualTestContext {
+        fn update_app<R>(&mut self, update: impl FnOnce(&mut App) -> R) -> R {
+            self.update(|_, cx| update(cx))
+        }
+    }
+
+    fn first_diff_hunk_start_row(editor: &Entity<Editor>, cx: &App) -> Option<u32> {
+        editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .snapshot(cx)
+            .diff_hunks()
+            .next()
+            .map(|hunk| hunk.row_range.start.0)
+    }
+
+    fn active_diff_entity_id(
+        editor: &Entity<Editor>,
+        buffer: &Entity<Buffer>,
+        cx: &App,
+    ) -> Option<gpui::EntityId> {
+        let buffer_id = buffer.read(cx).remote_id();
+        editor
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .diff_for(buffer_id)
+            .map(|diff| diff.entity_id())
+    }
+
+    fn tracked_thread(thread: &Entity<AcpThread>) -> (AgentType, Entity<AcpThread>) {
+        (AgentType::NativeAgent, thread.clone())
+    }
+
+    fn active_tracked_thread(thread: &Entity<AcpThread>) -> (AgentType, Entity<AcpThread>) {
+        tracked_thread(thread)
+    }
+
+    fn review_source_key(session_id: &acp::SessionId) -> AgentThreadKey {
+        AgentThreadKey {
+            agent_type: AgentType::NativeAgent,
+            session_id: session_id.clone(),
+        }
+    }
+
+    #[test]
+    fn test_inline_source_display_label_truncates_long_names() {
+        assert_eq!(
+            inline_source_display_label("Claude".into()),
+            SharedString::from("Claude")
+        );
+        assert_eq!(
+            inline_source_display_label("VeryLongAgentName With Context".into()),
+            SharedString::from("VeryLongAgentName With Cont...")
+        );
+    }
+
+    #[test]
+    fn test_review_source_label_uses_title_or_session_suffix() {
+        assert_eq!(
+            review_source_label_parts(
+                &SharedString::from("Codex"),
+                &SharedString::from("Fix login"),
+                &acp::SessionId::new("abcdef123456".to_string()),
+            ),
+            SharedString::from("Codex: Fix login")
+        );
+        assert_eq!(
+            review_source_label_parts(
+                &SharedString::from("Codex"),
+                &SharedString::from(DEFAULT_THREAD_TITLE),
+                &acp::SessionId::new("abcdef123456".to_string()),
+            ),
+            SharedString::from("Codex (123456)")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_distinguishes_same_session_id_across_agents(
+        cx: &mut TestAppContext,
+    ) {
+        use action_log::ActionLog;
+
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let shared_session_id = acp::SessionId::new("shared-session".to_string());
+        let action_log_a = cx.new(|_| ActionLog::new(project.clone()));
+        let action_log_b = cx.new(|_| ActionLog::new(project.clone()));
+        let thread_a = cx.new(|cx| {
+            AcpThread::new(
+                None,
+                "Thread A",
+                Some(path!("/test").into()),
+                Rc::new(acp_thread::StubAgentConnection::new()),
+                project.clone(),
+                action_log_a.clone(),
+                shared_session_id.clone(),
+                watch::Receiver::constant(acp::PromptCapabilities::default()),
+                cx,
+            )
+        });
+        let thread_b = cx.new(|cx| {
+            AcpThread::new(
+                None,
+                "Thread B",
+                Some(path!("/test").into()),
+                Rc::new(acp_thread::StubAgentConnection::new()),
+                project.clone(),
+                action_log_b.clone(),
+                shared_session_id.clone(),
+                watch::Receiver::constant(acp::PromptCapabilities::default()),
+                cx,
+            )
+        });
+
+        let agent_type_a = AgentType::NativeAgent;
+        let agent_type_b = AgentType::Custom {
+            name: "codex-acp".into(),
+        };
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![
+                    (agent_type_a.clone(), thread_a.clone()),
+                    (agent_type_b.clone(), thread_b.clone()),
+                ],
+                Some((agent_type_a.clone(), thread_a.clone())),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let agent_diff = AgentDiff::global(cx);
+            assert_eq!(
+                agent_diff
+                    .read(cx)
+                    .reviewing_editors
+                    .get(&editor.downgrade())
+                    .map(|state| state.sources.len()),
+                Some(2),
+            );
+            let selected_thread = agent_diff
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("the default source should resolve");
+            assert_eq!(selected_thread.entity_id(), thread_a.entity_id());
+        });
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &AgentThreadKey {
+                        agent_type: agent_type_b.clone(),
+                        session_id: shared_session_id.clone(),
+                    },
+                    cx,
+                );
+            });
+        });
+
+        cx.update_app(|cx| {
+            let selected_thread = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("switching by composite key should resolve the matching thread");
+            assert_eq!(selected_thread.entity_id(), thread_b.entity_id());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_preserves_selected_source_when_priority_changes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_a = thread_a.read_with(cx, |thread, _| thread.session_id().clone());
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let agent_diff = AgentDiff::global(cx);
+            let reviewing_thread = agent_diff
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("editor should have a selected review thread");
+            assert_eq!(reviewing_thread.read(cx).session_id(), &session_id_a);
+            assert_eq!(
+                agent_diff
+                    .read(cx)
+                    .reviewing_editors
+                    .get(&editor.downgrade())
+                    .map(|state| state.sources.len()),
+                Some(2),
+            );
+        });
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "abc\ndef\ndEf\nghi",
+        );
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_b)),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let reviewing_thread = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("editor should preserve its selected source after reprioritization");
+            assert_eq!(reviewing_thread.read(cx).session_id(), &session_id_a);
+        });
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.text(cx)),
+            "abc\ndef\ndEf\nghi",
+            "changing the active thread should preserve inline diffs on the editor",
+        );
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+
+        cx.update_app(|cx| {
+            let reviewing_thread = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("editor should switch to the requested source");
+            assert_eq!(reviewing_thread.read(cx).session_id(), &session_id_b);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_routes_reject_and_diff_pane_to_owner_thread(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "file1": "abc\ndef\nghi",
+                "file2": "jkl\nmno\npqr"
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path1 = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+        let buffer_path2 = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file2", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_a = thread_a.read_with(cx, |thread, _| thread.session_id().clone());
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer1 = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path1, cx))
+            .await
+            .unwrap();
+        let buffer2 = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path2, cx))
+            .await
+            .unwrap();
+        let editor1 = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer1.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor1.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer1.clone(), cx));
+            buffer1.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer1.clone(), cx));
+
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer2.clone(), cx));
+            buffer2.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(0, 0)..Point::new(0, 1), "J")], None, cx)
+                    .unwrap();
+            });
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer2.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_b)),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let reviewing_thread = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_thread(&editor1.downgrade())
+                .expect("editor should still be owned by the thread with the visible diff");
+            assert_eq!(reviewing_thread.read(cx).session_id(), &session_id_a);
+            assert_eq!(
+                AgentDiff::active_thread_session_id_for_workspace(&workspace.downgrade(), cx),
+                Some(session_id_b.clone())
+            );
+        });
+
+        cx.update(|window, cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.deploy_pane_from_editor(&editor1, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let diff_pane = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<AgentDiffPane>(cx).unwrap()
+        });
+        assert_eq!(
+            diff_pane
+                .read_with(cx, |pane, _| pane.thread.clone())
+                .entity_id(),
+            thread_a.entity_id(),
+            "opening the review pane from the editor should use the owner thread",
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor1, true, true, window, cx);
+        });
+        workspace.update(cx, |_, cx| {
+            cx.dispatch_action(&crate::Reject);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            editor1.read_with(cx, |editor, cx| editor.text(cx)),
+            "abc\ndef\nghi",
+            "rejecting from the editor should apply to the owner thread's diff",
+        );
+        assert!(
+            action_log_a
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "reject should clear the owner thread's changed buffer",
+        );
+        assert!(
+            !action_log_b
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "rejecting the background owner diff should not clear the active thread's unrelated changes",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_routes_selected_source_for_same_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(0, 0)..Point::new(0, 1), "A")], None, cx)
+                    .unwrap();
+            });
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let selected_source = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_source(&editor.downgrade())
+                .expect("the first source should be selected by default");
+            assert_eq!(
+                AgentDiff::global(cx)
+                    .read(cx)
+                    .reviewing_editors
+                    .get(&editor.downgrade())
+                    .map(|state| state.sources.len()),
+                Some(2),
+            );
+            assert_eq!(first_diff_hunk_start_row(&editor, cx), Some(1));
+            assert_eq!(
+                active_diff_entity_id(&editor, &buffer, cx),
+                Some(selected_source.diff.entity_id()),
+                "the editor should project the selected source diff",
+            );
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let selected_source = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_source(&editor.downgrade())
+                .expect("switching the selector should update the selected source");
+            assert_eq!(
+                first_diff_hunk_start_row(&editor, cx),
+                Some(0),
+                "switching the selector should refresh the inline diff projection",
+            );
+            assert_eq!(
+                active_diff_entity_id(&editor, &buffer, cx),
+                Some(selected_source.diff.entity_id()),
+                "switching the selector should replace the active diff in the multibuffer",
+            );
+        });
+
+        cx.update(|window, cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.deploy_pane_from_editor(&editor, window, cx);
+            });
+        });
+        cx.run_until_parked();
+
+        let diff_pane = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<AgentDiffPane>(cx).unwrap()
+        });
+        assert_eq!(
+            diff_pane
+                .read_with(cx, |pane, _| pane.thread.clone())
+                .entity_id(),
+            thread_b.entity_id(),
+            "opening the review pane should follow the selected inline source",
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor, true, true, window, cx);
+        });
+        workspace.update(cx, |_, cx| {
+            cx.dispatch_action(&crate::Reject);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.as_rope().to_string()),
+            "abc\ndef\ndEf\nghi",
+            "rejecting the selected source should only revert that source's edits",
+        );
+        assert!(
+            !action_log_a
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "the non-selected source should still have reviewable changes",
+        );
+        assert!(
+            action_log_b
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "the selected source should be cleared after reject",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_routes_keep_for_selected_source_on_same_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(0, 0)..Point::new(0, 1), "A")], None, cx)
+                    .unwrap();
+            });
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor, true, true, window, cx);
+        });
+        workspace.update(cx, |_, cx| {
+            cx.dispatch_action(&crate::Keep);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.as_rope().to_string()),
+            "Abc\ndef\ndEf\nghi",
+            "keeping the selected source should preserve both edits in the buffer",
+        );
+        assert!(
+            !action_log_a
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "the non-selected source should remain reviewable after Keep",
+        );
+        assert!(
+            action_log_b
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "Keep should clear the selected source",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_routes_keep_all_and_reject_all_to_selected_source(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(buffer_path.clone(), cx)
+            })
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        let apply_edits = |buffer: &Entity<Buffer>,
+                           action_log_a: &Entity<action_log::ActionLog>,
+                           action_log_b: &Entity<action_log::ActionLog>,
+                           cx: &mut App| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(0, 0)..Point::new(0, 1), "A")], None, cx)
+                    .unwrap();
+            });
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        };
+
+        cx.update_app(|cx| {
+            apply_edits(&buffer, &action_log_a, &action_log_b, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor, true, true, window, cx);
+        });
+        workspace.update(cx, |_, cx| {
+            cx.dispatch_action(&crate::KeepAll);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            !action_log_a
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "KeepAll should not clear the non-selected source",
+        );
+        assert!(
+            action_log_b
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "KeepAll should clear the selected source",
+        );
+
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        cx.update_app(|cx| {
+            apply_edits(&buffer, &action_log_a, &action_log_b, cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+
+        workspace.update(cx, |_, cx| {
+            cx.dispatch_action(&crate::RejectAll);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.as_rope().to_string()),
+            "abc\ndef\ndEf\nghi",
+            "RejectAll should revert only the selected source edits",
+        );
+        assert!(
+            !action_log_a
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "RejectAll should not clear the non-selected source",
+        );
+        assert!(
+            action_log_b
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "RejectAll should clear the selected source",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_falls_back_when_selected_source_disappears(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_a = thread_a.read_with(cx, |thread, _| thread.session_id().clone());
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(0, 0)..Point::new(0, 1), "A")], None, cx)
+                    .unwrap();
+            });
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+
+        cx.update_app(|cx| {
+            let selected_thread = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("the explicit selection should be applied");
+            assert_eq!(selected_thread.read(cx).session_id(), &session_id_b);
+        });
+
+        cx.update_app(|cx| {
+            action_log_b.update(cx, |log, cx| log.keep_all_edits(None, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let agent_diff = AgentDiff::global(cx);
+            let selected_thread = agent_diff
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("the editor should fall back to the remaining source");
+            assert_eq!(selected_thread.read(cx).session_id(), &session_id_a);
+            assert_eq!(
+                agent_diff
+                    .read(cx)
+                    .reviewing_editors
+                    .get(&editor.downgrade())
+                    .map(|state| state.sources.len()),
+                Some(1),
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_diff_pane_keep_all_survives_when_other_threads_still_have_changes(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            json!({
+                "file1": "abc\ndef\nghi",
+                "file2": "jkl\nmno\npqr",
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path1 = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+        let buffer_path2 = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file2", cx)
+            })
+            .unwrap();
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let buffer1 = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path1, cx))
+            .await
+            .unwrap();
+        let buffer2 = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path2, cx))
+            .await
+            .unwrap();
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer1.clone(), cx));
+            buffer1.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer1.clone(), cx));
+
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer2.clone(), cx));
+            buffer2.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(0, 0)..Point::new(0, 1), "J")], None, cx)
+                    .unwrap();
+            });
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer2.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            AgentDiffPane::deploy(thread_a.clone(), workspace.downgrade(), window, cx).unwrap();
+        });
+        cx.run_until_parked();
+
+        let diff_pane = workspace.update(cx, |workspace, cx| {
+            workspace.active_item_as::<AgentDiffPane>(cx).unwrap()
+        });
+        assert!(
+            !diff_pane.read_with(cx, |pane, cx| pane.multibuffer.read(cx).is_empty()),
+            "thread A should initially have reviewable changes in the pane",
+        );
+
+        diff_pane.update_in(cx, |pane, window, cx| {
+            pane.keep_all(&KeepAll, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert!(
+            diff_pane.read_with(cx, |pane, cx| pane.multibuffer.read(cx).is_empty()),
+            "keeping all changes should leave the pane empty instead of crashing",
+        );
+        assert!(
+            action_log_a
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "thread A should be cleared after Keep All",
+        );
+        assert!(
+            !action_log_b
+                .read_with(cx, |log, cx| log.changed_buffers(cx))
+                .is_empty(),
+            "thread B should keep its pending changes",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_clears_editor_when_no_sources_remain(cx: &mut TestAppContext) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::set_active_thread(
+                &workspace.downgrade(),
+                AgentType::NativeAgent,
+                thread,
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            assert!(matches!(
+                AgentDiff::global(cx)
+                    .read(cx)
+                    .editor_state(&editor.downgrade()),
+                EditorState::Reviewing
+            ));
+        });
+
+        cx.update_app(|cx| {
+            action_log.update(cx, |log, cx| log.keep_all_edits(None, cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let agent_diff = AgentDiff::global(cx);
+            assert!(matches!(
+                agent_diff.read(cx).editor_state(&editor.downgrade()),
+                EditorState::Idle
+            ));
+            assert!(
+                agent_diff
+                    .read(cx)
+                    .selected_review_source(&editor.downgrade())
+                    .is_none(),
+                "editor state should be cleared once there are no valid sources",
+            );
+            assert!(
+                !agent_diff
+                    .read(cx)
+                    .reviewing_editors
+                    .contains_key(&editor.downgrade()),
+                "reviewing editor bookkeeping should be removed when no sources remain",
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_disabling_setting_clears_inline_review(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::set_active_thread(
+                &workspace.downgrade(),
+                AgentType::NativeAgent,
+                thread,
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            assert!(matches!(
+                AgentDiff::global(cx)
+                    .read(cx)
+                    .editor_state(&editor.downgrade()),
+                EditorState::Reviewing
+            ));
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = false;
+                store.override_global(agent_settings);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let agent_diff = AgentDiff::global(cx);
+            assert!(matches!(
+                agent_diff.read(cx).editor_state(&editor.downgrade()),
+                EditorState::Idle
+            ));
+            assert!(
+                agent_diff
+                    .read(cx)
+                    .selected_review_source(&editor.downgrade())
+                    .is_none(),
+                "disabling single file review should clear all inline review state",
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_refreshes_source_title_after_rename(cx: &mut TestAppContext) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let action_log = thread.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::set_active_thread(
+                &workspace.downgrade(),
+                AgentType::NativeAgent,
+                thread.clone(),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let source = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_source(&editor.downgrade())
+                .expect("editor should have a selected review source");
+            assert_eq!(source.title, SharedString::from(DEFAULT_THREAD_TITLE));
+        });
+
+        cx.update_app(|cx| {
+            thread
+                .update(cx, |thread, cx| {
+                    thread.set_title("Renamed Thread".into(), cx)
+                })
+                .detach_and_log_err(cx);
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let source = AgentDiff::global(cx)
+                .read(cx)
+                .selected_review_source(&editor.downgrade())
+                .expect("editor should keep a selected review source after rename");
+            assert_eq!(source.title, SharedString::from("Renamed Thread"));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_file_review_falls_back_when_selected_thread_is_removed(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update_app(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            prompt_store::init(cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
+            language_model::init_settings(cx);
+            workspace::register_project_item::<Editor>(cx);
+        });
+
+        cx.update_app(|cx| {
+            SettingsStore::update_global(cx, |store, _cx| {
+                let mut agent_settings = store.get::<AgentSettings>(None).clone();
+                agent_settings.single_file_review = true;
+                store.override_global(agent_settings);
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({"file1": "abc\ndef\nghi"}))
+            .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("test/file1", cx)
+            })
+            .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let connection = Rc::new(acp_thread::StubAgentConnection::new());
+        let thread_a = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+        let thread_b = cx
+            .update_app(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new(path!("/test")), cx)
+            })
+            .await
+            .unwrap();
+
+        let session_id_a = thread_a.read_with(cx, |thread, _| thread.session_id().clone());
+        let session_id_b = thread_b.read_with(cx, |thread, _| thread.session_id().clone());
+        let action_log_a = thread_a.read_with(cx, |thread, _| thread.action_log().clone());
+        let action_log_b = thread_b.read_with(cx, |thread, _| thread.action_log().clone());
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a), tracked_thread(&thread_b)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+
+        cx.update_app(|cx| {
+            action_log_a.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            action_log_b.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer
+                    .edit([(Point::new(1, 1)..Point::new(1, 2), "E")], None, cx)
+                    .unwrap();
+            });
+            action_log_a.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+            action_log_b.update(cx, |log, cx| log.buffer_edited(buffer.clone(), cx));
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                agent_diff.select_review_source(
+                    &editor.downgrade(),
+                    &review_source_key(&session_id_b),
+                    cx,
+                );
+            });
+        });
+
+        cx.update(|window, cx| {
+            AgentDiff::sync_workspace_threads(
+                &workspace.downgrade(),
+                vec![tracked_thread(&thread_a)],
+                Some(active_tracked_thread(&thread_a)),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+
+        cx.update_app(|cx| {
+            let agent_diff = AgentDiff::global(cx);
+            let selected_thread = agent_diff
+                .read(cx)
+                .selected_review_thread(&editor.downgrade())
+                .expect("editor should fall back to a remaining thread when the selected one is removed");
+            assert_eq!(selected_thread.read(cx).session_id(), &session_id_a);
+            assert_ne!(selected_thread.read(cx).session_id(), &session_id_b);
+            assert_eq!(
+                agent_diff
+                    .read(cx)
+                    .reviewing_editors
+                    .get(&editor.downgrade())
+                    .map(|state| state.sources.len()),
+                Some(1),
+                "only the remaining source should stay attached to the editor",
+            );
+        });
+    }
+
     #[gpui::test]
     async fn test_multibuffer_agent_diff(cx: &mut TestAppContext) {
-        cx.update(|cx| {
+        cx.update_app(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
             prompt_store::init(cx);
@@ -1831,7 +4285,7 @@ mod tests {
 
         let connection = Rc::new(acp_thread::StubAgentConnection::new());
         let thread = cx
-            .update(|cx| {
+            .update_app(|cx| {
                 connection
                     .clone()
                     .new_session(project.clone(), Path::new(path!("/test")), cx)
@@ -1853,7 +4307,7 @@ mod tests {
             .update(cx, |project, cx| project.open_buffer(buffer_path, cx))
             .await
             .unwrap();
-        cx.update(|_, cx| {
+        cx.update_app(|cx| {
             action_log.update(cx, |log, cx| log.buffer_read(buffer.clone(), cx));
             buffer.update(cx, |buffer, cx| {
                 buffer
@@ -1963,7 +4417,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_single_file_review_diff(cx: &mut TestAppContext) {
-        cx.update(|cx| {
+        cx.update_app(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
             prompt_store::init(cx);
@@ -1972,7 +4426,7 @@ mod tests {
             workspace::register_project_item::<Editor>(cx);
         });
 
-        cx.update(|cx| {
+        cx.update_app(|cx| {
             SettingsStore::update_global(cx, |store, _cx| {
                 let mut agent_settings = store.get::<AgentSettings>(None).clone();
                 agent_settings.single_file_review = true;
@@ -2022,7 +4476,7 @@ mod tests {
 
         let connection = Rc::new(acp_thread::StubAgentConnection::new());
         let thread = cx
-            .update(|_, cx| {
+            .update_app(|cx| {
                 connection
                     .clone()
                     .new_session(project.clone(), Path::new(path!("/test")), cx)
@@ -2033,7 +4487,13 @@ mod tests {
 
         // Set the active thread
         cx.update(|window, cx| {
-            AgentDiff::set_active_thread(&workspace.downgrade(), thread.clone(), window, cx)
+            AgentDiff::set_active_thread(
+                &workspace.downgrade(),
+                AgentType::NativeAgent,
+                thread.clone(),
+                window,
+                cx,
+            )
         });
 
         let buffer1 = project
@@ -2073,7 +4533,7 @@ mod tests {
         );
 
         // Make changes
-        cx.update(|_, cx| {
+        cx.update_app(|cx| {
             action_log.update(cx, |log, cx| log.buffer_read(buffer1.clone(), cx));
             buffer1.update(cx, |buffer, cx| {
                 buffer

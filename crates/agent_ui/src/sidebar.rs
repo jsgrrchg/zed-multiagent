@@ -1,6 +1,6 @@
+use crate::connection_view::agent_thread_tab_status;
 use crate::threads_archive_view::{ThreadsArchiveView, ThreadsArchiveViewEvent};
 use crate::{Agent, AgentPanel, AgentPanelEvent, NewThread};
-use acp_thread::ThreadStatus;
 use action_log::DiffStats;
 use agent::ThreadStore;
 use agent_client_protocol as acp;
@@ -444,7 +444,7 @@ impl Sidebar {
         agent_panel_ref
             .parent_threads(cx)
             .into_iter()
-            .map(|thread_view| {
+            .map(|(agent_type, thread_view)| {
                 let thread_view_ref = thread_view.read(cx);
                 let thread = thread_view_ref.thread.read(cx);
 
@@ -452,18 +452,10 @@ impl Sidebar {
                 let icon_from_external_svg = thread_view_ref.agent_icon_from_external_svg.clone();
                 let title = thread.title();
                 let session_id = thread.session_id().clone();
-                let is_background = agent_panel_ref.is_background_thread(&session_id);
+                let is_background =
+                    agent_panel_ref.is_background_thread(&session_id, &agent_type, cx);
 
-                let status = if thread.is_waiting_for_confirmation() {
-                    AgentThreadStatus::WaitingForConfirmation
-                } else if thread.had_error() {
-                    AgentThreadStatus::Error
-                } else {
-                    match thread.status() {
-                        ThreadStatus::Generating => AgentThreadStatus::Running,
-                        ThreadStatus::Idle => AgentThreadStatus::Completed,
-                    }
-                };
+                let status = agent_thread_tab_status(&thread);
 
                 let diff_stats = thread.action_log().read(cx).diff_stats(cx);
 
@@ -491,7 +483,7 @@ impl Sidebar {
         self.focused_thread = active_workspace
             .as_ref()
             .and_then(|ws| ws.read(cx).panel::<AgentPanel>(cx))
-            .and_then(|panel| panel.read(cx).active_connection_view().cloned())
+            .and_then(|panel| panel.read(cx).active_connection_view(cx))
             .and_then(|cv| cv.read(cx).parent_id(cx));
 
         let thread_store = ThreadStore::try_global(cx);

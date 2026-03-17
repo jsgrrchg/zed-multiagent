@@ -30,6 +30,10 @@ impl UserMessageId {
 pub trait AgentConnection {
     fn telemetry_id(&self) -> SharedString;
 
+    fn display_name(&self) -> SharedString {
+        self.telemetry_id()
+    }
+
     fn new_session(
         self: Rc<Self>,
         project: Entity<Project>,

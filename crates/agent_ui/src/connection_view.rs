@@ -12,12 +12,17 @@ use agent_servers::AgentServer;
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_settings::{AgentProfileId, AgentSettings};
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow};
 use arrayvec::ArrayVec;
 use audio::{Audio, Sound};
 use buffer_diff::BufferDiff;
 use client::zed_urls;
 use collections::{HashMap, HashSet, IndexMap};
+use db::{
+    query,
+    sqlez::{domain::Domain, thread_safe_connection::ThreadSafeConnection},
+    sqlez_macros::sql,
+};
 use editor::scroll::Autoscroll;
 use editor::{
     Editor, EditorEvent, EditorMode, MultiBuffer, PathKey, SelectionEffects, SizingBehavior,
@@ -27,11 +32,11 @@ use file_icons::FileIcons;
 use fs::Fs;
 use futures::FutureExt as _;
 use gpui::{
-    Action, Animation, AnimationExt, AnyView, App, ClickEvent, ClipboardItem, CursorStyle,
-    ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla, ListOffset, ListState,
-    ObjectFit, PlatformDisplay, ScrollHandle, SharedString, Subscription, Task, TextStyle,
-    WeakEntity, Window, WindowHandle, div, ease_in_out, img, linear_color_stop, linear_gradient,
-    list, point, pulsating_between,
+    Action, Animation, AnimationExt, AnyElement, AnyView, App, ClickEvent, ClipboardItem,
+    CursorStyle, ElementId, Empty, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    Global, Hsla, ListOffset, ListState, ObjectFit, PlatformDisplay, ScrollHandle, SharedString,
+    Subscription, Task, TextStyle, WeakEntity, Window, WindowHandle, div, ease_in_out, img,
+    linear_color_stop, linear_gradient, list, point, pulsating_between,
 };
 use language::Buffer;
 use language_model::LanguageModelRegistry;
@@ -39,7 +44,9 @@ use markdown::{Markdown, MarkdownElement, MarkdownFont, MarkdownStyle};
 use project::{AgentServerStore, ExternalAgentServerName, Project, ProjectEntryId};
 use prompt_store::{PromptId, PromptStore};
 use rope::Point;
+use serde::{Deserialize, Serialize};
 use settings::{NotifyWhenAgentWaiting, Settings as _, SettingsStore};
+use std::any::Any;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,17 +54,18 @@ use std::time::Instant;
 use std::{collections::BTreeMap, rc::Rc, time::Duration};
 use terminal_view::terminal_panel::TerminalPanel;
 use text::Anchor;
-use theme::AgentFontSize;
+use theme::AgentUiFontSize;
 use ui::{
-    Callout, CircularProgress, CommonAnimationExt, ContextMenu, ContextMenuEntry, CopyButton,
-    DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor, IconDecoration, IconDecorationKind,
-    KeyBinding, PopoverMenu, PopoverMenuHandle, SpinnerLabel, TintColor, Tooltip, WithScrollbar,
-    prelude::*, right_click_menu,
+    AgentThreadStatus, Callout, CircularProgress, CommonAnimationExt, ContextMenu,
+    ContextMenuEntry, CopyButton, DecoratedIcon, DiffStat, Disclosure, Divider, DividerColor,
+    IconDecoration, IconDecorationKind, Indicator, KeyBinding, PopoverMenu, PopoverMenuHandle,
+    SpinnerLabel, TintColor, Tooltip, WithScrollbar, prelude::*, right_click_menu,
 };
 use util::{ResultExt, size::format_file_size, time::duration_alt_display};
 use util::{debug_panic, defer};
 use workspace::{
-    CollaboratorId, MultiWorkspace, NewTerminal, Toast, Workspace, notifications::NotificationId,
+    CollaboratorId, DraggedSelection, DraggedTab, ItemId, MultiWorkspace, NewTerminal,
+    SerializableItem, Toast, Workspace, WorkspaceDb, WorkspaceId, notifications::NotificationId,
 };
 use zed_actions::agent::{Chat, ToggleModelSelector};
 use zed_actions::assistant::OpenRulesLibrary;
@@ -70,7 +78,6 @@ use crate::ModelSelectorPopover;
 use crate::agent_connection_store::{
     AgentConnectedState, AgentConnectionEntryEvent, AgentConnectionStore,
 };
-use crate::agent_diff::AgentDiff;
 use crate::entry_view_state::{EntryViewEvent, ViewEvent};
 use crate::message_editor::{MessageEditor, MessageEditorEvent};
 use crate::profile_selector::{ProfileProvider, ProfileSelector};
@@ -185,6 +192,7 @@ impl Conversation {
             }
             AcpThreadEvent::NewEntry
             | AcpThreadEvent::TitleUpdated
+            | AcpThreadEvent::StatusChanged
             | AcpThreadEvent::TokenUsageUpdated
             | AcpThreadEvent::EntryUpdated(_)
             | AcpThreadEvent::EntriesRemoved(_)
@@ -302,9 +310,374 @@ impl Conversation {
 
 pub enum AcpServerViewEvent {
     ActiveThreadChanged,
+    TabStateChanged,
 }
 
 impl EventEmitter<AcpServerViewEvent> for ConnectionView {}
+
+pub(crate) fn agent_thread_tab_status(thread: &AcpThread) -> AgentThreadStatus {
+    if thread.is_waiting_for_confirmation() {
+        AgentThreadStatus::WaitingForConfirmation
+    } else if thread.had_error() {
+        AgentThreadStatus::Error
+    } else {
+        match thread.status() {
+            ThreadStatus::Generating => AgentThreadStatus::Running,
+            ThreadStatus::Idle => AgentThreadStatus::Completed,
+        }
+    }
+}
+
+fn render_agent_tab_indicator(status: AgentThreadStatus) -> Option<AnyElement> {
+    match status {
+        AgentThreadStatus::Completed => None,
+        AgentThreadStatus::Running => {
+            Some(Indicator::dot().color(Color::Accent).into_any_element())
+        }
+        AgentThreadStatus::Error => Some(Indicator::dot().color(Color::Error).into_any_element()),
+        AgentThreadStatus::WaitingForConfirmation => Some(
+            div()
+                .child(Indicator::dot().color(Color::Warning))
+                .with_animation(
+                    "agent-tab-needs-confirmation",
+                    Animation::new(Duration::from_secs(1))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.0)),
+                    |element, opacity| element.opacity(opacity),
+                )
+                .into_any_element(),
+        ),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct AgentThreadItem {
+    connection_view: Entity<ConnectionView>,
+    _subscriptions: Vec<Subscription>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl AgentThreadItem {
+    pub fn new(connection_view: Entity<ConnectionView>, cx: &mut Context<Self>) -> Self {
+        let subscriptions = vec![
+            cx.subscribe(&connection_view, |_, _, event, cx| match event {
+                AcpServerViewEvent::ActiveThreadChanged => {
+                    cx.emit(workspace::item::ItemEvent::UpdateTab);
+                    cx.notify();
+                }
+                AcpServerViewEvent::TabStateChanged => {
+                    cx.emit(workspace::item::ItemEvent::UpdateTab);
+                }
+            }),
+        ];
+
+        Self {
+            connection_view,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    pub fn connection_view(&self) -> Entity<ConnectionView> {
+        self.connection_view.clone()
+    }
+}
+
+impl EventEmitter<workspace::item::ItemEvent> for AgentThreadItem {}
+
+impl Focusable for AgentThreadItem {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.connection_view.read(cx).focus_handle(cx)
+    }
+}
+
+impl workspace::Item for AgentThreadItem {
+    type Event = workspace::item::ItemEvent;
+
+    fn include_in_nav_history() -> bool {
+        false
+    }
+
+    fn tab_icon(&self, _window: &Window, cx: &App) -> Option<Icon> {
+        let (custom_icon, builtin_icon) = self.connection_view.read(cx).item_tab_icon(cx);
+        Some(
+            custom_icon
+                .map(Icon::from_external_svg)
+                .unwrap_or_else(|| Icon::new(builtin_icon)),
+        )
+    }
+
+    fn tab_indicator(&self, cx: &App) -> Option<AnyElement> {
+        let status = self.connection_view.read(cx).item_tab_status(cx);
+        render_agent_tab_indicator(status)
+    }
+
+    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
+        self.connection_view.read(cx).item_tab_title(cx)
+    }
+
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        self.connection_view.read(cx).item_tab_tooltip_text(cx)
+    }
+
+    fn can_consume_drop(&self, dropped: &dyn Any, cx: &App) -> bool {
+        self.connection_view
+            .read(cx)
+            .can_accept_composer_drop(dropped, cx)
+    }
+
+    fn allows_pane_navigation_history(&self) -> bool {
+        false
+    }
+
+    fn handle_drop(
+        &self,
+        _active_pane: &workspace::Pane,
+        dropped: &dyn Any,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.connection_view.update(cx, |connection_view, cx| {
+            connection_view.handle_composer_drop(dropped, window, cx)
+        })
+    }
+
+    fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(workspace::item::ItemEvent)) {
+        f(*event);
+    }
+}
+
+impl Render for AgentThreadItem {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        self.connection_view.clone().into_any_element()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AgentSessionViewKey {
+    workspace_id: WorkspaceId,
+    agent: Agent,
+    session_id: acp::SessionId,
+}
+
+#[derive(Default)]
+struct AgentSessionViewRegistry(HashMap<AgentSessionViewKey, WeakEntity<ConnectionView>>);
+
+impl Global for AgentSessionViewRegistry {}
+
+fn agent_session_view_key(
+    workspace_id: WorkspaceId,
+    agent: &Agent,
+    session_id: &acp::SessionId,
+) -> AgentSessionViewKey {
+    AgentSessionViewKey {
+        workspace_id,
+        agent: agent.clone(),
+        session_id: session_id.clone(),
+    }
+}
+
+pub(crate) fn find_registered_agent_session_view(
+    workspace_id: Option<WorkspaceId>,
+    agent: &Agent,
+    session_id: &acp::SessionId,
+    cx: &App,
+) -> Option<Entity<ConnectionView>> {
+    let workspace_id = workspace_id?;
+    let registry = cx.try_global::<AgentSessionViewRegistry>()?;
+    registry
+        .0
+        .get(&agent_session_view_key(workspace_id, agent, session_id))
+        .and_then(|view| view.upgrade())
+}
+
+pub(crate) fn register_agent_session_view(
+    workspace_id: Option<WorkspaceId>,
+    agent: &Agent,
+    session_id: &acp::SessionId,
+    server_view: &Entity<ConnectionView>,
+    cx: &mut App,
+) {
+    let Some(workspace_id) = workspace_id else {
+        return;
+    };
+
+    let registry = cx.default_global::<AgentSessionViewRegistry>();
+    registry.0.retain(|_, view| view.upgrade().is_some());
+    registry.0.insert(
+        agent_session_view_key(workspace_id, agent, session_id),
+        server_view.downgrade(),
+    );
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SerializedAgentThreadItem {
+    session_id: String,
+    agent: Agent,
+    title: Option<String>,
+    cwd: Option<PathBuf>,
+}
+
+impl SerializableItem for AgentThreadItem {
+    fn serialized_item_kind() -> &'static str {
+        "AgentThreadItem"
+    }
+
+    fn cleanup(
+        workspace_id: WorkspaceId,
+        alive_items: Vec<ItemId>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        workspace::delete_unloaded_items(
+            alive_items,
+            workspace_id,
+            "agent_thread_items",
+            &AGENT_THREAD_ITEM_DB,
+            cx,
+        )
+    }
+
+    fn deserialize(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        window.spawn(cx, async move |cx| {
+            let serialized_item = AGENT_THREAD_ITEM_DB
+                .get_state(item_id, workspace_id)?
+                .context("No serialized agent thread item found")?;
+            let serialized_item: SerializedAgentThreadItem =
+                serde_json::from_str(&serialized_item)?;
+            let session_id = acp::SessionId::new(serialized_item.session_id.clone());
+
+            let existing_server_view = cx.update(|_window, cx| {
+                find_registered_agent_session_view(
+                    Some(workspace_id),
+                    &serialized_item.agent,
+                    &session_id,
+                    cx,
+                )
+            })?;
+
+            if let Some(server_view) = existing_server_view {
+                let existing_workspace_item = workspace.read_with(cx, |workspace, cx| {
+                    workspace.panes().iter().find_map(|pane| {
+                        pane.read(cx).items().find_map(|item| {
+                            let item = item.downcast::<AgentThreadItem>()?;
+                            (item.read(cx).connection_view().entity_id() == server_view.entity_id())
+                                .then_some(item)
+                        })
+                    })
+                })?;
+                let existing_panel_item = workspace.read_with(cx, |workspace, cx| {
+                    workspace.panel::<AgentPanel>(cx).and_then(|panel| {
+                        panel
+                            .read(cx)
+                            .has_panel_agent_item_for_server_view_id(server_view.entity_id(), cx)
+                            .then_some(())
+                    })
+                })?;
+
+                if existing_workspace_item.is_some() || existing_panel_item.is_some() {
+                    return Err(anyhow!(
+                        "agent session {} is already represented in the workspace or panel",
+                        session_id.0
+                    ));
+                }
+
+                return cx.update(|_window, cx| {
+                    Ok(cx.new(|cx| AgentThreadItem::new(server_view, cx)))
+                })?;
+            }
+
+            let prompt_store = match cx.update(|_window, cx| PromptStore::global(cx)) {
+                Ok(task) => task.await.ok(),
+                Err(_) => None,
+            };
+            let thread_store = cx.update(|_window, cx| ThreadStore::global(cx))?;
+            let fs = project.read_with(cx, |project, _| project.fs().clone());
+            let connection_store = cx.update(|_window, cx| {
+                cx.new(|cx| AgentConnectionStore::new(project.clone(), cx))
+            })?;
+
+            let agent = serialized_item.agent.clone();
+            let server = agent.server(fs, thread_store.clone());
+            let resume_session_id = Some(session_id.clone());
+            let title = serialized_item.title.map(SharedString::from);
+            let cwd = serialized_item.cwd;
+            let thread_store = matches!(agent, Agent::NativeAgent).then_some(thread_store);
+            let connection_key = agent.clone();
+
+            cx.update(|window, cx| {
+                Ok(cx.new(|cx| {
+                    let connection_view = cx.new(|cx| {
+                        ConnectionView::new(
+                            server,
+                            connection_store,
+                            connection_key,
+                            resume_session_id,
+                            cwd,
+                            title,
+                            None,
+                            workspace,
+                            project,
+                            thread_store,
+                            prompt_store,
+                            window,
+                            cx,
+                        )
+                    });
+                    register_agent_session_view(
+                        Some(workspace_id),
+                        &agent,
+                        &session_id,
+                        &connection_view,
+                        cx,
+                    );
+                    AgentThreadItem::new(connection_view, cx)
+                }))
+            })?
+        })
+    }
+
+    fn serialize(
+        &mut self,
+        workspace: &mut Workspace,
+        item_id: ItemId,
+        _closing: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let workspace_id = workspace.database_id()?;
+        let connection_view = self.connection_view.read(cx);
+        let session_id = connection_view.item_session_id(cx)?;
+        let title = connection_view.item_tab_title(cx);
+        let title = (title.as_ref() != "New Thread").then(|| title.to_string());
+        let serialized_item = SerializedAgentThreadItem {
+            session_id: session_id.0.to_string(),
+            agent: connection_view.connection_key().clone(),
+            title,
+            cwd: connection_view.item_cwd(cx),
+        };
+        let serialized_item = match serde_json::to_string(&serialized_item) {
+            Ok(serialized_item) => serialized_item,
+            Err(error) => return Some(Task::ready(Err(error.into()))),
+        };
+
+        Some(cx.background_spawn(async move {
+            AGENT_THREAD_ITEM_DB
+                .save_state(item_id, workspace_id, serialized_item)
+                .await
+        }))
+    }
+
+    fn should_serialize(&self, event: &Self::Event) -> bool {
+        matches!(event, workspace::item::ItemEvent::UpdateTab)
+    }
+}
 
 pub struct ConnectionView {
     agent: Rc<dyn AgentServer>,
@@ -370,6 +743,67 @@ impl ConnectionView {
         connected.threads.get(session_id).cloned()
     }
 
+    fn item_thread(&self, cx: &App) -> Option<Entity<ThreadView>> {
+        self.parent_thread(cx)
+            .or_else(|| self.active_thread().cloned())
+    }
+
+    pub fn item_tab_title(&self, cx: &App) -> SharedString {
+        self.item_thread(cx)
+            .map(|thread_view| thread_view.read(cx).thread.read(cx).title())
+            .unwrap_or_else(|| self.title(cx))
+    }
+
+    pub fn item_tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        Some(self.item_tab_title(cx))
+    }
+
+    pub fn item_tab_icon(&self, cx: &App) -> (Option<SharedString>, IconName) {
+        if let Some(thread_view) = self.item_thread(cx) {
+            let thread_view = thread_view.read(cx);
+            (
+                thread_view.agent_icon_from_external_svg.clone(),
+                thread_view.agent_icon,
+            )
+        } else {
+            let custom_icon = self
+                .agent_server_store
+                .read(cx)
+                .agent_icon(&ExternalAgentServerName(self.agent.name()))
+                .or_else(|| {
+                    project::AgentRegistryStore::try_global(cx).and_then(|store| {
+                        store
+                            .read(cx)
+                            .agent(self.agent.name().as_ref())
+                            .and_then(|agent| agent.icon_path().cloned())
+                    })
+                });
+            (custom_icon, self.agent.logo())
+        }
+    }
+
+    pub fn item_tab_status(&self, cx: &App) -> AgentThreadStatus {
+        if let Some(thread_view) = self.item_thread(cx) {
+            let thread_view = thread_view.read(cx);
+            let thread = thread_view.thread.read(cx);
+            agent_thread_tab_status(&thread)
+        } else if matches!(self.server_state, ServerState::LoadError { .. }) {
+            AgentThreadStatus::Error
+        } else {
+            AgentThreadStatus::Completed
+        }
+    }
+
+    pub fn item_session_id(&self, cx: &App) -> Option<acp::SessionId> {
+        self.item_thread(cx)
+            .map(|thread_view| thread_view.read(cx).id.clone())
+    }
+
+    pub fn item_cwd(&self, cx: &App) -> Option<PathBuf> {
+        self.item_thread(cx)
+            .and_then(|thread_view| thread_view.read(cx).thread.read(cx).cwd().cloned())
+    }
+
     pub fn as_connected(&self) -> Option<&ConnectedServerState> {
         match &self.server_state {
             ServerState::Connected(connected) => Some(connected),
@@ -400,6 +834,47 @@ impl ConnectionView {
         }
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         cx.notify();
+    }
+}
+
+struct AgentThreadItemDb(ThreadSafeConnection);
+
+impl Domain for AgentThreadItemDb {
+    const NAME: &str = stringify!(AgentThreadItemDb);
+
+    const MIGRATIONS: &[&str] = &[sql!(
+        CREATE TABLE agent_thread_items (
+            workspace_id INTEGER,
+            item_id INTEGER UNIQUE,
+            state TEXT,
+
+            PRIMARY KEY(workspace_id, item_id),
+            FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
+            ON DELETE CASCADE
+        ) STRICT;
+    )];
+}
+
+db::static_connection!(AGENT_THREAD_ITEM_DB, AgentThreadItemDb, [WorkspaceDb]);
+
+impl AgentThreadItemDb {
+    query! {
+        pub async fn save_state(
+            item_id: ItemId,
+            workspace_id: WorkspaceId,
+            state: String
+        ) -> Result<()> {
+            INSERT OR REPLACE INTO agent_thread_items(item_id, workspace_id, state)
+            VALUES (?, ?, ?)
+        }
+    }
+
+    query! {
+        pub fn get_state(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<String>> {
+            SELECT state
+            FROM agent_thread_items
+            WHERE item_id = ? AND workspace_id = ?
+        }
     }
 }
 
@@ -495,7 +970,7 @@ impl ConnectionView {
         let agent_server_store = project.read(cx).agent_server_store().clone();
         let subscriptions = vec![
             cx.observe_global_in::<SettingsStore>(window, Self::agent_ui_font_size_changed),
-            cx.observe_global_in::<AgentFontSize>(window, Self::agent_ui_font_size_changed),
+            cx.observe_global_in::<AgentUiFontSize>(window, Self::agent_ui_font_size_changed),
             cx.subscribe_in(
                 &agent_server_store,
                 window,
@@ -866,8 +1341,6 @@ impl ConnectionView {
             list_state.scroll_to(scroll_position);
         }
 
-        AgentDiff::set_active_thread(&self.workspace, thread.clone(), window, cx);
-
         let connection = thread.read(cx).connection().clone();
         let session_id = thread.read(cx).session_id().clone();
 
@@ -1161,9 +1634,17 @@ impl ConnectionView {
         &self.workspace
     }
 
-    pub fn title(&self, _cx: &App) -> SharedString {
+    pub fn connection_key(&self) -> &Agent {
+        &self.connection_key
+    }
+
+    pub fn title(&self, cx: &App) -> SharedString {
         match &self.server_state {
-            ServerState::Connected(_) => "New Thread".into(),
+            ServerState::Connected(_) => self
+                .parent_thread(cx)
+                .or_else(|| self.active_thread().cloned())
+                .map(|thread_view| thread_view.read(cx).thread.read(cx).title())
+                .unwrap_or_else(|| "New Thread".into()),
             ServerState::Loading(_) => "Loading…".into(),
             ServerState::LoadError { error, .. } => match error {
                 LoadError::Unsupported { .. } => format!("Upgrade {}", self.agent.name()).into(),
@@ -1197,6 +1678,17 @@ impl ConnectionView {
 
     pub fn is_loading(&self) -> bool {
         matches!(self.server_state, ServerState::Loading { .. })
+    }
+
+    /// Returns true when the connection is in a permanent error state that cannot be
+    /// recovered without user action (e.g. install failure, process exit, unknown error).
+    /// `LoadError::Unsupported` is excluded because it shows an actionable upgrade prompt.
+    pub fn is_permanent_load_error(&self) -> bool {
+        matches!(
+            &self.server_state,
+            ServerState::LoadError { error, .. }
+                if !matches!(error, LoadError::Unsupported { .. })
+        )
     }
 
     fn update_turn_tokens(&mut self, cx: &mut Context<Self>) {
@@ -1410,7 +1902,10 @@ impl ConnectionView {
                         }
                     });
                 }
-                cx.notify();
+                cx.emit(AcpServerViewEvent::TabStateChanged);
+            }
+            AcpThreadEvent::StatusChanged => {
+                cx.emit(AcpServerViewEvent::TabStateChanged);
             }
             AcpThreadEvent::PromptCapabilitiesUpdated => {
                 if let Some(active) = self.thread_view(&thread_id) {
@@ -2543,6 +3038,159 @@ impl ConnectionView {
         }
     }
 
+    fn handle_project_paths_drop(
+        &mut self,
+        paths: Vec<project::ProjectPath>,
+        added_worktrees: Vec<Entity<project::Worktree>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle(cx).focus(window, cx);
+        self.insert_dragged_files(paths, added_worktrees, window, cx);
+    }
+
+    fn can_accept_composer_drop(&self, dropped: &dyn Any, cx: &App) -> bool {
+        if dropped.downcast_ref::<DraggedSelection>().is_some() {
+            return true;
+        }
+
+        if dropped.downcast_ref::<ExternalPaths>().is_some() {
+            return self.project.read(cx).is_local();
+        }
+
+        dropped.downcast_ref::<DraggedTab>().is_some_and(|tab| {
+            tab.item.downcast::<AgentThreadItem>().is_none() && tab.item.project_path(cx).is_some()
+        })
+    }
+
+    fn handle_composer_drop(
+        &mut self,
+        dropped: &dyn Any,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(tab) = dropped.downcast_ref::<DraggedTab>() {
+            if !self.can_accept_composer_drop(tab, cx) {
+                return false;
+            }
+
+            let project_paths = tab
+                .pane
+                .read(cx)
+                .item_for_index(tab.ix)
+                .and_then(|item| item.project_path(cx))
+                .into_iter()
+                .collect::<Vec<_>>();
+            self.handle_project_paths_drop(project_paths, vec![], window, cx);
+            return true;
+        }
+
+        if let Some(selection) = dropped.downcast_ref::<DraggedSelection>() {
+            let project_paths = selection
+                .items()
+                .filter_map(|item| self.project.read(cx).path_for_entry(item.entry_id, cx))
+                .collect::<Vec<_>>();
+            self.handle_project_paths_drop(project_paths, vec![], window, cx);
+            return true;
+        }
+
+        let Some(paths) = dropped.downcast_ref::<ExternalPaths>() else {
+            return false;
+        };
+        if !self.can_accept_composer_drop(paths, cx) {
+            return false;
+        }
+
+        let tasks = paths
+            .paths()
+            .iter()
+            .map(|path| Workspace::project_path_for_path(self.project.clone(), path, false, cx))
+            .collect::<Vec<_>>();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut project_paths = vec![];
+            let mut added_worktrees = vec![];
+            let opened_paths = futures::future::join_all(tasks).await;
+            for entry in opened_paths {
+                if let Some((worktree, project_path)) = entry.log_err() {
+                    added_worktrees.push(worktree);
+                    project_paths.push(project_path);
+                }
+            }
+
+            this.update_in(cx, |this, window, cx| {
+                this.handle_project_paths_drop(project_paths, added_worktrees, window, cx);
+            })
+            .ok();
+        })
+        .detach();
+
+        true
+    }
+
+    fn render_context_drop_target(&self, cx: &Context<Self>) -> impl IntoElement {
+        let connection_view = cx.entity().downgrade();
+        let can_drop_connection_view = connection_view.clone();
+        let dragged_tab_connection_view = connection_view.clone();
+        let dragged_selection_connection_view = connection_view.clone();
+        let external_paths_connection_view = connection_view;
+
+        div()
+            .invisible()
+            .absolute()
+            .top_0()
+            .right_0()
+            .bottom_0()
+            .left_0()
+            .bg(cx.theme().colors().drop_target_background)
+            .can_drop(move |dropped, _window, cx| {
+                can_drop_connection_view
+                    .read_with(cx, |this, cx| this.can_accept_composer_drop(dropped, cx))
+                    .unwrap_or(false)
+            })
+            .drag_over::<DraggedTab>(move |drop_target, tab, _, cx| {
+                if dragged_tab_connection_view
+                    .read_with(cx, |this, cx| this.can_accept_composer_drop(tab, cx))
+                    .unwrap_or(false)
+                {
+                    drop_target.visible()
+                } else {
+                    drop_target
+                }
+            })
+            .drag_over::<DraggedSelection>(move |drop_target, selection, _, cx| {
+                if dragged_selection_connection_view
+                    .read_with(cx, |this, cx| this.can_accept_composer_drop(selection, cx))
+                    .unwrap_or(false)
+                {
+                    drop_target.visible()
+                } else {
+                    drop_target
+                }
+            })
+            .drag_over::<ExternalPaths>(move |drop_target, paths, _, cx| {
+                if external_paths_connection_view
+                    .read_with(cx, |this, cx| this.can_accept_composer_drop(paths, cx))
+                    .unwrap_or(false)
+                {
+                    drop_target.visible()
+                } else {
+                    drop_target
+                }
+            })
+            .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
+                this.handle_composer_drop(tab, window, cx);
+            }))
+            .on_drop(
+                cx.listener(move |this, selection: &DraggedSelection, window, cx| {
+                    this.handle_composer_drop(selection, window, cx);
+                }),
+            )
+            .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
+                this.handle_composer_drop(paths, window, cx);
+            }))
+    }
+
     /// Inserts the selected text into the message editor or the message being
     /// edited, if any.
     pub(crate) fn insert_selections(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2682,6 +3330,7 @@ impl Render for ConnectionView {
 
         v_flex()
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .bg(cx.theme().colors().panel_background)
             .child(match &self.server_state {
@@ -2738,6 +3387,10 @@ impl Render for ConnectionView {
                     }
                 }
             })
+            .when(
+                matches!(&self.server_state, ServerState::Connected(_)),
+                |this| this.child(self.render_context_drop_target(cx)),
+            )
     }
 }
 
@@ -2776,12 +3429,13 @@ pub(crate) mod tests {
     use assistant_text_thread::TextThreadStore;
     use editor::MultiBufferOffset;
     use fs::FakeFs;
-    use gpui::{EventEmitter, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
     use parking_lot::Mutex;
     use project::Project;
     use serde_json::json;
     use settings::SettingsStore;
     use std::any::Any;
+    use std::cell::Cell;
     use std::path::{Path, PathBuf};
     use std::rc::Rc;
     use std::sync::Arc;
@@ -2847,6 +3501,86 @@ pub(crate) mod tests {
             assert!(!view.show_external_source_prompt_warning);
             assert_eq!(view.message_editor.read(cx).text(cx), "");
             assert_eq!(view.thread.read(cx).entries().len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_expand_message_editor_toggles_manual_height(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (thread_view, cx) = setup_thread_view(StubAgentServer::default_response(), cx).await;
+
+        active_thread(&thread_view, cx).update_in(cx, |view, window, cx| {
+            view.message_editor_resize.conversation_height = Some(gpui::px(320.));
+            view.message_editor_resize.body_height = Some(gpui::px(180.));
+            view.expand_message_editor(&ExpandMessageEditor, window, cx);
+        });
+
+        active_thread(&thread_view, cx).read_with(cx, |view, _cx| {
+            assert!(
+                view.manual_message_editor_height().is_some(),
+                "expand should enable a manual message editor height"
+            );
+            assert_eq!(
+                view.manual_message_editor_height(),
+                Some(gpui::px(500.)),
+                "expand should maximize the message editor to the available panel height"
+            );
+        });
+
+        active_thread(&thread_view, cx).update_in(cx, |view, window, cx| {
+            view.expand_message_editor(&ExpandMessageEditor, window, cx);
+        });
+
+        active_thread(&thread_view, cx).read_with(cx, |view, _cx| {
+            assert!(
+                view.manual_message_editor_height().is_none(),
+                "expand should toggle back to auto height"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_message_editor_manual_height_persists_after_send(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (thread_view, cx) = setup_thread_view(StubAgentServer::default_response(), cx).await;
+
+        active_thread(&thread_view, cx).update(cx, |view, cx| {
+            view.set_manual_message_editor_height(Some(gpui::px(320.)), cx);
+        });
+
+        let message_editor = message_editor(&thread_view, cx);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Hello", window, cx);
+        });
+
+        active_thread(&thread_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        active_thread(&thread_view, cx).read_with(cx, |view, _cx| {
+            assert_eq!(view.manual_message_editor_height(), Some(gpui::px(320.)));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_expand_message_editor_ignored_in_v2_empty_state(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_flags(true, vec!["agent-v2".to_string()]);
+        });
+
+        let (thread_view, cx) = setup_thread_view(StubAgentServer::default_response(), cx).await;
+
+        active_thread(&thread_view, cx).update_in(cx, |view, window, cx| {
+            view.expand_message_editor(&ExpandMessageEditor, window, cx);
+        });
+
+        active_thread(&thread_view, cx).read_with(cx, |view, _cx| {
+            assert!(
+                view.manual_message_editor_height().is_none(),
+                "expand should not set a manual message editor height in the v2 empty state"
+            );
         });
     }
 
@@ -3773,7 +4507,7 @@ pub(crate) mod tests {
         workspace
             .update_in(cx, |workspace, window, cx| {
                 workspace.add_item_to_active_pane(
-                    Box::new(cx.new(|_| ThreadViewItem(thread_view.clone()))),
+                    Box::new(cx.new(|cx| AgentThreadItem::new(thread_view.clone(), cx))),
                     None,
                     true,
                     window,
@@ -3783,40 +4517,208 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    struct ThreadViewItem(Entity<ConnectionView>);
+    #[gpui::test]
+    async fn test_agent_thread_item_uses_connection_view_metadata(cx: &mut TestAppContext) {
+        init_test(cx);
 
-    impl Item for ThreadViewItem {
-        type Event = ();
-
-        fn include_in_nav_history() -> bool {
-            false
-        }
-
-        fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-            "Test".into()
-        }
-    }
-
-    impl EventEmitter<()> for ThreadViewItem {}
-
-    impl Focusable for ThreadViewItem {
-        fn focus_handle(&self, cx: &App) -> FocusHandle {
-            self.0.read(cx).focus_handle(cx)
-        }
-    }
-
-    impl Render for ThreadViewItem {
-        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            // Render the title editor in the element tree too. In the real app
-            // it is part of the agent panel
-            let title_editor = self
-                .0
+        let (connection_view, cx) =
+            setup_thread_view(StubAgentServer::default_response(), cx).await;
+        let item =
+            cx.update(|_window, cx| cx.new(|cx| AgentThreadItem::new(connection_view.clone(), cx)));
+        let expected_session_id = cx.read(|cx| {
+            connection_view
                 .read(cx)
                 .active_thread()
-                .map(|t| t.read(cx).title_editor.clone());
+                .expect("No active thread")
+                .read(cx)
+                .id
+                .clone()
+        });
 
-            v_flex().children(title_editor).child(self.0.clone())
-        }
+        cx.read(|cx| {
+            let item = item.read(cx);
+            assert_eq!(item.tab_content_text(0, cx), "Test Thread");
+            assert_eq!(item.tab_tooltip_text(cx), Some("Test Thread".into()));
+            assert_eq!(
+                item.focus_handle(cx),
+                connection_view.read(cx).focus_handle(cx)
+            );
+        });
+
+        let has_icon = cx.update(|window, cx| item.read(cx).tab_icon(window, cx).is_some());
+        assert!(has_icon);
+
+        cx.read(|cx| {
+            assert_eq!(
+                connection_view.read(cx).item_session_id(cx),
+                Some(expected_session_id.clone())
+            );
+            assert_eq!(
+                connection_view.read(cx).item_tab_status(cx),
+                AgentThreadStatus::Completed
+            );
+            assert_eq!(
+                connection_view.read(cx).item_tab_icon(cx).1,
+                ui::IconName::Ai
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_thread_item_emits_update_tab_when_title_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (connection_view, cx) =
+            setup_thread_view(StubAgentServer::default_response(), cx).await;
+        let item =
+            cx.update(|_window, cx| cx.new(|cx| AgentThreadItem::new(connection_view.clone(), cx)));
+        let update_tab_events = Rc::new(Cell::new(0));
+        let updates = update_tab_events.clone();
+
+        let _subscription = cx.update(|_window, cx| {
+            cx.subscribe(&item, move |_, event: &workspace::item::ItemEvent, _cx| {
+                if matches!(event, workspace::item::ItemEvent::UpdateTab) {
+                    updates.set(updates.get() + 1);
+                }
+            })
+        });
+
+        let thread = cx.read(|cx| {
+            connection_view
+                .read(cx)
+                .active_thread()
+                .expect("No active thread")
+                .read(cx)
+                .thread
+                .clone()
+        });
+        cx.update(|_window, cx| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .set_title("Renamed Thread".into(), cx)
+                    .detach_and_log_err(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(update_tab_events.get() > 0);
+        cx.read(|cx| {
+            assert_eq!(item.read(cx).tab_content_text(0, cx), "Renamed Thread");
+            assert_eq!(
+                item.read(cx).tab_tooltip_text(cx),
+                Some("Renamed Thread".into())
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_thread_item_updates_indicator_for_running_state(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let connection = StubAgentConnection::new();
+        let (connection_view, cx) =
+            setup_thread_view(StubAgentServer::new(connection.clone()), cx).await;
+        let item =
+            cx.update(|_window, cx| cx.new(|cx| AgentThreadItem::new(connection_view.clone(), cx)));
+        let update_tab_events = Rc::new(Cell::new(0));
+        let updates = update_tab_events.clone();
+
+        let _subscription = cx.update(|_window, cx| {
+            cx.subscribe(&item, move |_, event: &workspace::item::ItemEvent, _cx| {
+                if matches!(event, workspace::item::ItemEvent::UpdateTab) {
+                    updates.set(updates.get() + 1);
+                }
+            })
+        });
+
+        let message_editor = message_editor(&connection_view, cx);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Hello", window, cx);
+        });
+
+        active_thread(&connection_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let session_id = cx.read(|cx| {
+            assert_eq!(
+                connection_view.read(cx).item_tab_status(cx),
+                AgentThreadStatus::Running
+            );
+            assert!(item.read(cx).tab_indicator(cx).is_some());
+
+            connection_view
+                .read(cx)
+                .active_thread()
+                .expect("No active thread")
+                .read(cx)
+                .thread
+                .read(cx)
+                .session_id()
+                .clone()
+        });
+
+        cx.update(|_window, _cx| {
+            connection.end_turn(session_id, acp::StopReason::EndTurn);
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            assert_eq!(
+                connection_view.read(cx).item_tab_status(cx),
+                AgentThreadStatus::Completed
+            );
+            assert!(item.read(cx).tab_indicator(cx).is_none());
+        });
+        assert!(update_tab_events.get() >= 2);
+    }
+
+    #[gpui::test]
+    async fn test_agent_thread_item_uses_waiting_indicator_for_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let tool_call_id = acp::ToolCallId::new("terminal-1");
+        let tool_call = acp::ToolCall::new(tool_call_id.clone(), "Run `cargo build --release`")
+            .kind(acp::ToolKind::Edit);
+        let permission_options = ToolPermissionContext::new(
+            TerminalTool::NAME,
+            vec!["cargo build --release".to_string()],
+        )
+        .build_permission_options();
+        let connection = StubAgentConnection::new()
+            .with_permission_requests(HashMap::from_iter([(tool_call_id, permission_options)]));
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::ToolCall(tool_call)]);
+
+        let (connection_view, cx) = setup_thread_view(StubAgentServer::new(connection), cx).await;
+        let item =
+            cx.update(|_window, cx| cx.new(|cx| AgentThreadItem::new(connection_view.clone(), cx)));
+
+        cx.update(|_window, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    notify_when_agent_waiting: NotifyWhenAgentWaiting::Never,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+
+        let message_editor = message_editor(&connection_view, cx);
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Run cargo build", window, cx);
+        });
+        active_thread(&connection_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            assert_eq!(
+                connection_view.read(cx).item_tab_status(cx),
+                AgentThreadStatus::WaitingForConfirmation
+            );
+            assert!(item.read(cx).tab_indicator(cx).is_some());
+        });
     }
 
     pub(crate) struct StubAgentServer<C> {

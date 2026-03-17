@@ -1,5 +1,5 @@
 use crate::thread_history::ThreadHistory;
-use crate::{AgentPanel, ConnectionView, RemoveHistory, RemoveSelectedThread};
+use crate::{Agent, AgentPanel, ConnectionView, RemoveHistory, RemoveSelectedThread};
 use acp_thread::AgentSessionInfo;
 use chrono::{Datelike as _, Local, NaiveDate, TimeDelta, Utc};
 use editor::{Editor, EditorEvent};
@@ -27,6 +27,7 @@ pub(crate) fn thread_title(entry: &AgentSessionInfo) -> &SharedString {
 }
 
 pub struct ThreadHistoryView {
+    agent: Agent,
     history: Entity<ThreadHistory>,
     scroll_handle: UniformListScrollHandle,
     selected_index: usize,
@@ -63,13 +64,17 @@ impl ListItemType {
 }
 
 pub enum ThreadHistoryViewEvent {
-    Open(AgentSessionInfo),
+    Open {
+        agent: Agent,
+        entry: AgentSessionInfo,
+    },
 }
 
 impl EventEmitter<ThreadHistoryViewEvent> for ThreadHistoryView {}
 
 impl ThreadHistoryView {
     pub fn new(
+        agent: Agent,
         history: Entity<ThreadHistory>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -98,6 +103,7 @@ impl ThreadHistoryView {
         let scroll_handle = UniformListScrollHandle::default();
 
         let mut this = Self {
+            agent,
             history,
             scroll_handle,
             selected_index: 0,
@@ -316,7 +322,10 @@ impl ThreadHistoryView {
         let Some(entry) = self.get_history_entry(ix) else {
             return;
         };
-        cx.emit(ThreadHistoryViewEvent::Open(entry.clone()));
+        cx.emit(ThreadHistoryViewEvent::Open {
+            agent: self.agent.clone(),
+            entry: entry.clone(),
+        });
     }
 
     fn remove_selected_thread(
@@ -640,6 +649,7 @@ impl Render for ThreadHistoryView {
 #[derive(IntoElement)]
 pub struct HistoryEntryElement {
     entry: AgentSessionInfo,
+    agent: Agent,
     thread_view: WeakEntity<ConnectionView>,
     selected: bool,
     hovered: bool,
@@ -648,9 +658,14 @@ pub struct HistoryEntryElement {
 }
 
 impl HistoryEntryElement {
-    pub fn new(entry: AgentSessionInfo, thread_view: WeakEntity<ConnectionView>) -> Self {
+    pub fn new(
+        entry: AgentSessionInfo,
+        agent: Agent,
+        thread_view: WeakEntity<ConnectionView>,
+    ) -> Self {
         Self {
             entry,
+            agent,
             thread_view,
             selected: false,
             hovered: false,
@@ -741,6 +756,7 @@ impl RenderOnce for HistoryEntryElement {
                 None
             })
             .on_click({
+                let agent = self.agent.clone();
                 let thread_view = self.thread_view.clone();
                 let entry = self.entry;
 
@@ -751,17 +767,15 @@ impl RenderOnce for HistoryEntryElement {
                     {
                         if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
                             panel.update(cx, |panel, cx| {
-                                if let Some(agent) = panel.selected_agent() {
-                                    panel.load_agent_thread(
-                                        agent,
-                                        entry.session_id.clone(),
-                                        entry.cwd.clone(),
-                                        entry.title.clone(),
-                                        true,
-                                        window,
-                                        cx,
-                                    );
-                                }
+                                panel.load_agent_thread(
+                                    agent.clone(),
+                                    entry.session_id.clone(),
+                                    entry.cwd.clone(),
+                                    entry.title.clone(),
+                                    true,
+                                    window,
+                                    cx,
+                                );
                             });
                         }
                     }

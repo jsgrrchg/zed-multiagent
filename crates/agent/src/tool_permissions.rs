@@ -528,7 +528,10 @@ mod tests {
     use crate::tools::{DeletePathTool, EditFileTool, FetchTool, TerminalTool};
     use agent_settings::{AgentProfileId, CompiledRegex, InvalidRegexPattern, ToolRules};
     use gpui::px;
-    use settings::{DefaultAgentView, DockPosition, NotifyWhenAgentWaiting};
+    use settings::{
+        DefaultAgentView, DockPosition, FocusComposerFallback, FocusComposerRouting,
+        NotifyWhenAgentWaiting,
+    };
     use std::sync::Arc;
 
     fn test_agent_settings(tool_permissions: ToolPermissions) -> AgentSettings {
@@ -561,6 +564,8 @@ mod tests {
             tool_permissions,
             show_turn_stats: false,
             new_thread_location: Default::default(),
+            focus_composer_routing: FocusComposerRouting::default(),
+            focus_composer_fallback: FocusComposerFallback::default(),
         }
     }
 

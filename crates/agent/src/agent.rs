@@ -1386,6 +1386,10 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         "zed".into()
     }
 
+    fn display_name(&self) -> SharedString {
+        "Zed Agent".into()
+    }
+
     fn new_session(
         self: Rc<Self>,
         project: Entity<Project>,

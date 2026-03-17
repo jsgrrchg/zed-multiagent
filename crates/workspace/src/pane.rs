@@ -874,15 +874,25 @@ impl Pane {
         self.nav_history.enable();
     }
 
-    pub fn can_navigate_backward(&self) -> bool {
-        !self.nav_history.0.lock().backward_stack.is_empty()
+    fn active_item_allows_pane_navigation_history(&self, cx: &App) -> bool {
+        self.active_item()
+            .is_none_or(|item| item.allows_pane_navigation_history(cx))
     }
 
-    pub fn can_navigate_forward(&self) -> bool {
-        !self.nav_history.0.lock().forward_stack.is_empty()
+    pub fn can_navigate_backward(&self, cx: &App) -> bool {
+        self.active_item_allows_pane_navigation_history(cx)
+            && !self.nav_history.0.lock().backward_stack.is_empty()
+    }
+
+    pub fn can_navigate_forward(&self, cx: &App) -> bool {
+        self.active_item_allows_pane_navigation_history(cx)
+            && !self.nav_history.0.lock().forward_stack.is_empty()
     }
 
     pub fn navigate_backward(&mut self, _: &GoBack, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_item_allows_pane_navigation_history(cx) {
+            return;
+        }
         if let Some(workspace) = self.workspace.upgrade() {
             let pane = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -894,6 +904,9 @@ impl Pane {
     }
 
     fn navigate_forward(&mut self, _: &GoForward, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_item_allows_pane_navigation_history(cx) {
+            return;
+        }
         if let Some(workspace) = self.workspace.upgrade() {
             let pane = cx.entity().downgrade();
             window.defer(cx, move |window, cx| {
@@ -2773,7 +2786,10 @@ impl Pane {
         let settings = ItemSettings::get_global(cx);
         let close_side = &settings.close_position;
         let show_close_button = &settings.show_close_button;
-        let indicator = render_item_indicator(item.boxed_clone(), cx);
+        let indicator = item.tab_indicator(cx).or_else(|| {
+            render_item_indicator(item.boxed_clone(), cx)
+                .map(|indicator| indicator.into_any_element())
+        });
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
         let is_first_item = ix == 0;
@@ -2899,95 +2915,99 @@ impl Pane {
             .on_drop(cx.listener(move |this, paths, window, cx| {
                 this.drag_split_direction = None;
                 this.handle_external_paths_drop(paths, window, cx)
-            }))
-            .start_slot::<Indicator>(indicator)
-            .map(|this| {
-                let end_slot_action: &'static dyn Action;
-                let end_slot_tooltip_text: &'static str;
-                let end_slot = if is_pinned {
-                    end_slot_action = &TogglePinTab;
-                    end_slot_tooltip_text = "Unpin Tab";
-                    IconButton::new("unpin tab", IconName::Pin)
-                        .shape(IconButtonShape::Square)
-                        .icon_color(Color::Muted)
-                        .size(ButtonSize::None)
-                        .icon_size(IconSize::Small)
-                        .on_click(cx.listener(move |pane, _, window, cx| {
-                            pane.unpin_tab_at(ix, window, cx);
-                        }))
-                } else {
-                    end_slot_action = &CloseActiveItem {
-                        save_intent: None,
-                        close_pinned: false,
-                    };
-                    end_slot_tooltip_text = "Close Tab";
-                    match show_close_button {
-                        ShowCloseButton::Always => IconButton::new("close tab", IconName::Close),
-                        ShowCloseButton::Hover => {
-                            IconButton::new("close tab", IconName::Close).visible_on_hover("")
-                        }
-                        ShowCloseButton::Hidden => return this,
-                    }
+            }));
+        let tab = if let Some(indicator) = indicator {
+            tab.start_slot(h_flex().child(indicator))
+        } else {
+            tab
+        }
+        .map(|this| {
+            let end_slot_action: &'static dyn Action;
+            let end_slot_tooltip_text: &'static str;
+            let end_slot = if is_pinned {
+                end_slot_action = &TogglePinTab;
+                end_slot_tooltip_text = "Unpin Tab";
+                IconButton::new("unpin tab", IconName::Pin)
                     .shape(IconButtonShape::Square)
                     .icon_color(Color::Muted)
                     .size(ButtonSize::None)
                     .icon_size(IconSize::Small)
                     .on_click(cx.listener(move |pane, _, window, cx| {
-                        pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
-                            .detach_and_log_err(cx);
+                        pane.unpin_tab_at(ix, window, cx);
                     }))
-                }
-                .map(|this| {
-                    if is_active {
-                        let focus_handle = focus_handle.clone();
-                        this.tooltip(move |window, cx| {
-                            Tooltip::for_action_in(
-                                end_slot_tooltip_text,
-                                end_slot_action,
-                                &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
-                                cx,
-                            )
-                        })
-                    } else {
-                        this.tooltip(Tooltip::text(end_slot_tooltip_text))
+            } else {
+                end_slot_action = &CloseActiveItem {
+                    save_intent: None,
+                    close_pinned: false,
+                };
+                end_slot_tooltip_text = "Close Tab";
+                match show_close_button {
+                    ShowCloseButton::Always => IconButton::new("close tab", IconName::Close),
+                    ShowCloseButton::Hover => {
+                        IconButton::new("close tab", IconName::Close).visible_on_hover("")
                     }
-                });
-                this.end_slot(end_slot)
-            })
-            .child(
-                h_flex()
-                    .id(("pane-tab-content", ix))
-                    .gap_1()
-                    .children(if let Some(decorated_icon) = decorated_icon {
-                        Some(decorated_icon.into_any_element())
-                    } else if let Some(icon) = icon {
-                        Some(icon.into_any_element())
-                    } else if !capability.editable() {
-                        Some(read_only_toggle(capability == Capability::Read).into_any_element())
-                    } else {
-                        None
+                    ShowCloseButton::Hidden => return this,
+                }
+                .shape(IconButtonShape::Square)
+                .icon_color(Color::Muted)
+                .size(ButtonSize::None)
+                .icon_size(IconSize::Small)
+                .on_click(cx.listener(move |pane, _, window, cx| {
+                    pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
+                        .detach_and_log_err(cx);
+                }))
+            }
+            .map(|this| {
+                if is_active {
+                    let focus_handle = focus_handle.clone();
+                    this.tooltip(move |window, cx| {
+                        Tooltip::for_action_in(
+                            end_slot_tooltip_text,
+                            end_slot_action,
+                            &window.focused(cx).unwrap_or_else(|| focus_handle.clone()),
+                            cx,
+                        )
                     })
-                    .child(label)
-                    .map(|this| match tab_tooltip_content {
-                        Some(TabTooltipContent::Text(text)) => {
-                            if capability.editable() {
-                                this.tooltip(Tooltip::text(text))
-                            } else {
-                                this.tooltip(move |_, cx| {
-                                    let text = text.clone();
-                                    Tooltip::with_meta(text, None, "Read-Only File", cx)
-                                })
-                            }
+                } else {
+                    this.tooltip(Tooltip::text(end_slot_tooltip_text))
+                }
+            });
+            this.end_slot(end_slot)
+        })
+        .child(
+            h_flex()
+                .id(("pane-tab-content", ix))
+                .gap_1()
+                .children(if let Some(decorated_icon) = decorated_icon {
+                    Some(decorated_icon.into_any_element())
+                } else if let Some(icon) = icon {
+                    Some(icon.into_any_element())
+                } else if !capability.editable() {
+                    Some(read_only_toggle(capability == Capability::Read).into_any_element())
+                } else {
+                    None
+                })
+                .child(label)
+                .map(|this| match tab_tooltip_content {
+                    Some(TabTooltipContent::Text(text)) => {
+                        if capability.editable() {
+                            this.tooltip(Tooltip::text(text))
+                        } else {
+                            this.tooltip(move |_, cx| {
+                                let text = text.clone();
+                                Tooltip::with_meta(text, None, "Read-Only File", cx)
+                            })
                         }
-                        Some(TabTooltipContent::Custom(element_fn)) => {
-                            this.tooltip(move |window, cx| element_fn(window, cx))
-                        }
-                        None => this,
-                    })
-                    .when(capability == Capability::Read && has_file_icon, |this| {
-                        this.child(read_only_toggle(true))
-                    }),
-            );
+                    }
+                    Some(TabTooltipContent::Custom(element_fn)) => {
+                        this.tooltip(move |window, cx| element_fn(window, cx))
+                    }
+                    None => this,
+                })
+                .when(capability == Capability::Read && has_file_icon, |this| {
+                    this.child(read_only_toggle(true))
+                }),
+        );
 
         let single_entry_to_resolve = (self.items[ix].buffer_kind(cx) == ItemBufferKind::Singleton)
             .then(|| self.items[ix].project_entry_ids(cx).get(0).copied())
@@ -3301,7 +3321,7 @@ impl Pane {
                     })
                 }
             })
-            .disabled(!self.can_navigate_backward())
+            .disabled(!self.can_navigate_backward(cx))
             .tooltip({
                 let focus_handle = focus_handle.clone();
                 move |window, cx| {
@@ -3324,7 +3344,7 @@ impl Pane {
                     })
                 }
             })
-            .disabled(!self.can_navigate_forward())
+            .disabled(!self.can_navigate_forward(cx))
             .tooltip({
                 let focus_handle = focus_handle.clone();
                 move |window, cx| {
@@ -3623,6 +3643,10 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.suppress_split_preview_for_consumed_drop(event.dragged_item(), cx) {
+            return;
+        }
+
         let can_split_predicate = self.can_split_predicate.take();
         let can_split = match &can_split_predicate {
             Some(can_split_predicate) => {
@@ -3671,6 +3695,20 @@ impl Pane {
         if direction != self.drag_split_direction {
             self.drag_split_direction = direction;
         }
+    }
+
+    fn active_item_consumes_drop(&self, dropped: &dyn Any, cx: &App) -> bool {
+        self.active_item()
+            .is_some_and(|item| item.can_consume_drop(dropped, cx))
+    }
+
+    fn suppress_split_preview_for_consumed_drop(&mut self, dropped: &dyn Any, cx: &App) -> bool {
+        if !self.active_item_consumes_drop(dropped, cx) {
+            return false;
+        }
+
+        self.drag_split_direction = None;
+        true
     }
 
     pub fn handle_tab_drop(
@@ -4087,6 +4125,12 @@ fn default_render_tab_bar_buttons(
     if !pane.has_focus(window, cx) && !pane.context_menu_focused(window, cx) {
         return (None, None);
     }
+    let render_extra_buttons = cx
+        .try_global::<crate::PaneTabBarButtonCallbacks>()
+        .map(|callbacks| callbacks.render_buttons);
+    let (extra_left_children, extra_right_children) = render_extra_buttons
+        .map(|render_buttons| render_buttons(pane, window, cx))
+        .unwrap_or((None, None));
     let (can_clone, can_split_move) = match pane.active_item() {
         Some(active_item) if active_item.can_split(cx) => (true, false),
         Some(_) => (false, pane.items_len() > 1),
@@ -4097,6 +4141,7 @@ fn default_render_tab_bar_buttons(
     let right_children = h_flex()
         // Instead we need to replicate the spacing from the [TabBar]'s `end_slot` here.
         .gap(DynamicSpacing::Base04.rems(cx))
+        .children(extra_right_children)
         .child(
             PopoverMenu::new("pane-tab-bar-popover-menu")
                 .trigger_with_tooltip(
@@ -4172,7 +4217,7 @@ fn default_render_tab_bar_buttons(
         })
         .into_any_element()
         .into();
-    (None, right_children)
+    (extra_left_children, right_children)
 }
 
 impl Focusable for Pane {
@@ -4453,6 +4498,9 @@ impl Render for Pane {
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|pane, _, window, cx| {
+                    if !pane.active_item_allows_pane_navigation_history(cx) {
+                        return;
+                    }
                     if let Some(workspace) = pane.workspace.upgrade() {
                         let pane = cx.entity().downgrade();
                         window.defer(cx, move |window, cx| {
@@ -4466,6 +4514,9 @@ impl Render for Pane {
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Forward),
                 cx.listener(|pane, _, window, cx| {
+                    if !pane.active_item_allows_pane_navigation_history(cx) {
+                        return;
+                    }
                     if let Some(workspace) = pane.workspace.upgrade() {
                         let pane = cx.entity().downgrade();
                         window.defer(cx, move |window, cx| {
@@ -4875,6 +4926,10 @@ mod tests {
 
         fn tab_content_text(&self, _detail: usize, _cx: &App) -> gpui::SharedString {
             "custom_drop_handling_item".into()
+        }
+
+        fn can_consume_drop(&self, dropped: &dyn std::any::Any, _cx: &App) -> bool {
+            dropped.downcast_ref::<DraggedTab>().is_some()
         }
 
         fn handle_drop(
@@ -5792,6 +5847,36 @@ mod tests {
 
         let target_item_ids = pane_item_ids(&target_pane, cx);
         assert_eq!(target_item_ids, vec![moved_item_id, custom_item_id]);
+    }
+
+    #[gpui::test]
+    async fn test_consumed_drop_clears_split_preview(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        let custom_item = pane.update_in(cx, |pane, window, cx| {
+            let custom_item = cx.new(CustomDropHandlingItem::new);
+            pane.add_item(Box::new(custom_item.clone()), true, true, None, window, cx);
+            custom_item
+        });
+
+        let dragged_tab = DraggedTab {
+            pane: pane.clone(),
+            item: custom_item.boxed_clone(),
+            ix: 0,
+            detail: 0,
+            is_active: true,
+        };
+
+        pane.update_in(cx, |pane, _window, cx| {
+            pane.drag_split_direction = Some(SplitDirection::Right);
+            assert!(pane.suppress_split_preview_for_consumed_drop(&dragged_tab, cx));
+            assert_eq!(pane.drag_split_direction, None);
+        });
     }
 
     #[gpui::test]
@@ -8452,6 +8537,60 @@ mod tests {
             has_closed_items,
             "closed item should be in closed_stack and reopenable"
         );
+    }
+
+    #[gpui::test]
+    async fn test_pane_navigation_buttons_respect_active_item_policy(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        pane.update_in(cx, |pane, window, cx| {
+            let blocked_item = Box::new(cx.new(|cx| {
+                TestItem::new(cx)
+                    .with_label("Blocked")
+                    .with_pane_navigation_history(false)
+            }));
+            pane.add_item(blocked_item.clone(), true, true, None, window, cx);
+
+            let history_entry = pane
+                .nav_history_for_item(&blocked_item)
+                .navigation_entry(None);
+            let mut history = pane.nav_history.0.lock();
+            history.backward_stack.push_back(history_entry.clone());
+            history.forward_stack.push_back(history_entry);
+        });
+
+        pane.read_with(cx, |pane, cx| {
+            assert!(!pane.can_navigate_backward(cx));
+            assert!(!pane.can_navigate_forward(cx));
+        });
+
+        pane.update_in(cx, |pane, window, cx| {
+            let allowed_item = Box::new(cx.new(|cx| TestItem::new(cx).with_label("Allowed")));
+            pane.add_item(allowed_item, false, false, None, window, cx);
+            pane.activate_item(1, false, false, window, cx);
+            let history_entry = pane
+                .active_item()
+                .unwrap()
+                .downcast::<TestItem>()
+                .map(|item| pane.nav_history_for_item(&item).navigation_entry(None))
+                .unwrap();
+            pane.nav_history
+                .0
+                .lock()
+                .backward_stack
+                .push_back(history_entry);
+        });
+
+        pane.read_with(cx, |pane, cx| {
+            assert!(pane.can_navigate_backward(cx));
+            assert!(!pane.can_navigate_forward(cx));
+        });
     }
 
     fn init_test(cx: &mut TestAppContext) {

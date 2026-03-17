@@ -194,6 +194,8 @@ pub struct TextThreadEditor {
     project: Entity<Project>,
     lsp_adapter_delegate: Option<Arc<dyn LspAdapterDelegate>>,
     editor: Entity<Editor>,
+    agent_icon: IconName,
+    agent_icon_from_external_svg: Option<SharedString>,
     pending_thought_process: Option<(CreaseId, language::Anchor)>,
     blocks: HashMap<MessageId, (MessageHeader, CustomBlockId)>,
     image_blocks: HashSet<CustomBlockId>,
@@ -239,6 +241,8 @@ impl TextThreadEditor {
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
         lsp_adapter_delegate: Option<Arc<dyn LspAdapterDelegate>>,
+        agent_icon: IconName,
+        agent_icon_from_external_svg: Option<SharedString>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -296,6 +300,8 @@ impl TextThreadEditor {
             text_thread,
             slash_commands,
             editor,
+            agent_icon,
+            agent_icon_from_external_svg,
             lsp_adapter_delegate,
             blocks: Default::default(),
             image_blocks: Default::default(),
@@ -373,6 +379,30 @@ impl TextThreadEditor {
 
             editor.set_show_edit_predictions(Some(show_edit_predictions), window, cx);
         });
+
+        if self.sync_tab_icon_with_settings(cx) {
+            cx.emit(EditorEvent::TitleChanged);
+        }
+    }
+
+    fn sync_tab_icon_with_settings(&mut self, cx: &App) -> bool {
+        let (agent_icon_from_external_svg, agent_icon) =
+            match LanguageModelRegistry::read_global(cx)
+                .default_model()
+                .map(|default| default.provider.icon())
+            {
+                Some(IconOrSvg::Svg(path)) => (Some(path), IconName::ZedAgent),
+                Some(IconOrSvg::Icon(icon)) => (None, icon),
+                None => (None, IconName::ZedAgent),
+            };
+
+        let changed = self.agent_icon != agent_icon
+            || self.agent_icon_from_external_svg != agent_icon_from_external_svg;
+
+        self.agent_icon = agent_icon;
+        self.agent_icon_from_external_svg = agent_icon_from_external_svg;
+
+        changed
     }
 
     pub fn text_thread(&self) -> &Entity<TextThread> {
@@ -1491,6 +1521,36 @@ impl TextThreadEditor {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        if let Some(agent_thread_item) =
+            workspace.recent_active_item_by_type::<crate::connection_view::AgentThreadItem>(cx)
+        {
+            let workspace = cx.entity().downgrade();
+            let agent_thread_item = agent_thread_item.downgrade();
+            let connection_view = agent_thread_item
+                .read_with(cx, |item, _| item.connection_view())
+                .ok()
+                .map(|connection_view| connection_view.downgrade());
+
+            // `insert_selections` resolves the source selection by reading the
+            // workspace, so defer until after this workspace action completes.
+            window.defer(cx, move |window, cx| {
+                if let Some(connection_view) = connection_view.and_then(|view| view.upgrade()) {
+                    connection_view.update(cx, |connection_view, cx| {
+                        connection_view.insert_selections(window, cx);
+                    });
+                }
+
+                if let (Some(workspace), Some(agent_thread_item)) =
+                    (workspace.upgrade(), agent_thread_item.upgrade())
+                {
+                    let _ = workspace.update(cx, |workspace, cx| {
+                        workspace.activate_item(&agent_thread_item, true, true, window, cx);
+                    });
+                }
+            });
+            return;
+        }
+
         let Some(agent_panel_delegate) = <dyn AgentPanelDelegate>::try_global(cx) else {
             return;
         };
@@ -2715,6 +2775,15 @@ impl Focusable for TextThreadEditor {
 impl Item for TextThreadEditor {
     type Event = editor::EditorEvent;
 
+    fn tab_icon(&self, _window: &Window, _cx: &App) -> Option<Icon> {
+        Some(
+            self.agent_icon_from_external_svg
+                .as_ref()
+                .map(|svg| Icon::from_external_svg(svg.clone()))
+                .unwrap_or_else(|| Icon::new(self.agent_icon)),
+        )
+    }
+
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
         util::truncate_and_trailoff(&self.title(cx), MAX_TAB_TITLE_LEN).into()
     }
@@ -3358,6 +3427,8 @@ mod tests {
                     fs,
                     weak_workspace,
                     project,
+                    None,
+                    IconName::ZedAgent,
                     None,
                     window,
                     cx,

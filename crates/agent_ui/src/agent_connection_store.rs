@@ -72,6 +72,10 @@ impl AgentConnectionStore {
         self.entries.get(key)
     }
 
+    pub fn invalidate_connection(&mut self, key: &Agent, cx: &mut Context<Self>) -> bool {
+        self.invalidate_connection_if(key, |_| true, cx)
+    }
+
     pub fn request_connection(
         &mut self,
         key: Agent,
@@ -107,7 +111,10 @@ impl AgentConnectionStore {
                                 cx.notify();
                             }
                         });
-                        this.update(cx, |this, _cx| this.entries.remove(&key)).ok();
+                        this.update(cx, |this, cx| {
+                            this.invalidate_connection_if_entry(&key, &entry, cx);
+                        })
+                        .ok();
                     }
                 }
             })
@@ -123,7 +130,10 @@ impl AgentConnectionStore {
                                     version.clone().into(),
                                 ));
                             });
-                            this.update(cx, |this, _cx| this.entries.remove(&key)).ok();
+                            this.update(cx, |this, cx| {
+                                this.invalidate_connection_if_entry(&key, &entry, cx);
+                            })
+                            .ok();
                         }
                     }
                 }
@@ -141,13 +151,16 @@ impl AgentConnectionStore {
         cx: &mut Context<Self>,
     ) {
         let store = store.read(cx);
+        let initial_entry_count = self.entries.len();
         self.entries.retain(|key, _| match key {
             Agent::NativeAgent => true,
             Agent::Custom { name } => store
                 .external_agents
                 .contains_key(&ExternalAgentServerName(name.clone())),
         });
-        cx.notify();
+        if self.entries.len() != initial_entry_count {
+            cx.notify();
+        }
     }
 
     fn start_connection(
@@ -178,5 +191,32 @@ impl AgentConnectionStore {
             },
         });
         (new_version_rx, connect_task)
+    }
+
+    fn invalidate_connection_if_entry(
+        &mut self,
+        key: &Agent,
+        entry: &Entity<AgentConnectionEntry>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.invalidate_connection_if(
+            key,
+            |current_entry| current_entry.entity_id() == entry.entity_id(),
+            cx,
+        )
+    }
+
+    fn invalidate_connection_if(
+        &mut self,
+        key: &Agent,
+        should_invalidate: impl FnOnce(&Entity<AgentConnectionEntry>) -> bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let should_remove = self.entries.get(key).is_some_and(should_invalidate);
+        if should_remove {
+            self.entries.remove(key);
+            cx.notify();
+        }
+        should_remove
     }
 }

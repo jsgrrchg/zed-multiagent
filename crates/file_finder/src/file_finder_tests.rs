@@ -3920,7 +3920,7 @@ async fn test_clear_navigation_history(cx: &mut TestAppContext) {
     // Verify navigation state before clear
     workspace.update(cx, |workspace, cx| {
         let pane = workspace.active_pane();
-        pane.read(cx).can_navigate_backward()
+        pane.read(cx).can_navigate_backward(cx)
     });
 
     // Clear navigation history
@@ -3930,11 +3930,11 @@ async fn test_clear_navigation_history(cx: &mut TestAppContext) {
     workspace.update(cx, |workspace, cx| {
         let pane = workspace.active_pane();
         assert!(
-            !pane.read(cx).can_navigate_backward(),
+            !pane.read(cx).can_navigate_backward(cx),
             "Should not be able to navigate backward after clearing history"
         );
         assert!(
-            !pane.read(cx).can_navigate_forward(),
+            !pane.read(cx).can_navigate_forward(cx),
             "Should not be able to navigate forward after clearing history"
         );
     });

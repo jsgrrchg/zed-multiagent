@@ -6708,8 +6708,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
         assert_eq!(get_path(pane, 0, cx), path_3.clone());
         assert_eq!(pane.preview_item_id(), None);
 
-        assert!(!pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(!pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     // Open item 1 as preview
@@ -6729,8 +6729,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().nth(1).unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     // Open item 2 as preview
@@ -6750,8 +6750,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().nth(1).unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     // Going back should show item 1 as preview
@@ -6771,8 +6771,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().nth(1).unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(pane.can_navigate_forward(cx));
     });
 
     // Closing item 1
@@ -6792,8 +6792,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
         assert_eq!(get_path(pane, 0, cx), path_3.clone());
         assert_eq!(pane.preview_item_id(), None);
 
-        assert!(pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     // Going back should show item 1 as preview
@@ -6813,8 +6813,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().nth(1).unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(pane.can_navigate_forward(cx));
     });
 
     // Close permanent tab
@@ -6833,8 +6833,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().next().unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(pane.can_navigate_forward(cx));
     });
 
     // Split pane to the right
@@ -6864,8 +6864,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().next().unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(pane.can_navigate_forward(cx));
     });
 
     right_pane.update(cx, |pane, cx| {
@@ -6873,8 +6873,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
         assert_eq!(get_path(pane, 0, cx), path_1.clone());
         assert_eq!(pane.preview_item_id(), None);
 
-        assert!(!pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(!pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     // Open item 2 as preview in right pane
@@ -6893,8 +6893,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().next().unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(pane.can_navigate_forward(cx));
     });
 
     right_pane.update(cx, |pane, cx| {
@@ -6906,8 +6906,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().nth(1).unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     // Focus left pane
@@ -6931,8 +6931,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().next().unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 
     right_pane.update(cx, |pane, cx| {
@@ -6944,8 +6944,8 @@ async fn test_preview_tabs(cx: &mut TestAppContext) {
             Some(pane.items().nth(1).unwrap().item_id())
         );
 
-        assert!(pane.can_navigate_backward());
-        assert!(!pane.can_navigate_forward());
+        assert!(pane.can_navigate_backward(cx));
+        assert!(!pane.can_navigate_forward(cx));
     });
 }
 

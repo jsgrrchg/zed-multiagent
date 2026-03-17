@@ -25,6 +25,29 @@ pub enum PanelEvent {
     Close,
 }
 
+pub struct PanelButtonContextMenuAction {
+    label: SharedString,
+    action: Box<dyn Action>,
+}
+
+impl PanelButtonContextMenuAction {
+    pub fn new(label: impl Into<SharedString>, action: Box<dyn Action>) -> Self {
+        Self {
+            label: label.into(),
+            action,
+        }
+    }
+}
+
+impl Clone for PanelButtonContextMenuAction {
+    fn clone(&self) -> Self {
+        Self {
+            label: self.label.clone(),
+            action: self.action.boxed_clone(),
+        }
+    }
+}
+
 pub use proto::PanelId;
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
@@ -38,6 +61,13 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self) -> Box<dyn Action>;
+    fn button_context_menu_actions(
+        &self,
+        _window: &Window,
+        _cx: &App,
+    ) -> Vec<PanelButtonContextMenuAction> {
+        Vec::new()
+    }
     fn icon_label(&self, _window: &Window, _: &App) -> Option<String> {
         None
     }
@@ -78,6 +108,11 @@ pub trait PanelHandle: Send + Sync {
     fn icon(&self, window: &Window, cx: &App) -> Option<ui::IconName>;
     fn icon_tooltip(&self, window: &Window, cx: &App) -> Option<&'static str>;
     fn toggle_action(&self, window: &Window, cx: &App) -> Box<dyn Action>;
+    fn button_context_menu_actions(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<PanelButtonContextMenuAction>;
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String>;
     fn panel_focus_handle(&self, cx: &App) -> FocusHandle;
     fn to_any(&self) -> AnyView;
@@ -166,6 +201,14 @@ where
 
     fn toggle_action(&self, _: &Window, cx: &App) -> Box<dyn Action> {
         self.read(cx).toggle_action()
+    }
+
+    fn button_context_menu_actions(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<PanelButtonContextMenuAction> {
+        self.read(cx).button_context_menu_actions(window, cx)
     }
 
     fn icon_label(&self, window: &Window, cx: &App) -> Option<String> {
@@ -924,6 +967,7 @@ impl Render for PanelButtons {
                     .log_err()?;
                 let name = entry.panel.persistent_name();
                 let panel = entry.panel.clone();
+                let panel_button_actions = entry.panel.button_context_menu_actions(window, cx);
 
                 let is_active_button = Some(i) == active_index && is_open;
                 let (action, tooltip) = if is_active_button {
@@ -944,17 +988,32 @@ impl Render for PanelButtons {
                 Some(
                     right_click_menu(name)
                         .menu(move |window, cx| {
+                            let panel_button_actions = panel_button_actions.clone();
+                            let panel = panel.clone();
                             const POSITIONS: [DockPosition; 3] = [
                                 DockPosition::Left,
                                 DockPosition::Right,
                                 DockPosition::Bottom,
                             ];
 
-                            ContextMenu::build(window, cx, |mut menu, _, cx| {
+                            ContextMenu::build(window, cx, move |mut menu, _, cx| {
+                                for action in &panel_button_actions {
+                                    menu = menu
+                                        .action(action.label.clone(), action.action.boxed_clone());
+                                }
+
+                                let mut rendered_panel_action_separator = false;
                                 for position in POSITIONS {
                                     if position != dock_position
                                         && panel.position_is_valid(position, cx)
                                     {
+                                        if !rendered_panel_action_separator
+                                            && !panel_button_actions.is_empty()
+                                        {
+                                            menu = menu.separator();
+                                            rendered_panel_action_separator = true;
+                                        }
+
                                         let panel = panel.clone();
                                         menu = menu.entry(
                                             format!("Dock {}", position.label()),

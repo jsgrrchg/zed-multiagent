@@ -991,6 +991,7 @@ impl From<&AcpThread> for ActionLogTelemetry {
 pub enum AcpThreadEvent {
     NewEntry,
     TitleUpdated,
+    StatusChanged,
     TokenUsageUpdated,
     EntryUpdated(usize),
     EntriesRemoved(Range<usize>),
@@ -1009,6 +1010,13 @@ pub enum AcpThreadEvent {
 }
 
 impl EventEmitter<AcpThreadEvent> for AcpThread {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThreadAttentionState {
+    is_generating: bool,
+    had_error: bool,
+    waiting_for_confirmation: bool,
+}
 
 #[derive(Debug, Clone)]
 pub enum TerminalProviderEvent {
@@ -1184,6 +1192,24 @@ impl AcpThread {
 
     pub fn entries(&self) -> &[AgentThreadEntry] {
         &self.entries
+    }
+
+    fn attention_state(&self) -> ThreadAttentionState {
+        ThreadAttentionState {
+            is_generating: self.running_turn.is_some(),
+            had_error: self.had_error(),
+            waiting_for_confirmation: self.is_waiting_for_confirmation(),
+        }
+    }
+
+    fn emit_status_changed_if_needed(
+        &self,
+        previous_state: ThreadAttentionState,
+        cx: &mut Context<Self>,
+    ) {
+        if self.attention_state() != previous_state {
+            cx.emit(AcpThreadEvent::StatusChanged);
+        }
     }
 
     pub fn session_id(&self) -> &acp::SessionId {
@@ -1559,6 +1585,7 @@ impl AcpThread {
         status: ToolCallStatus,
         cx: &mut Context<Self>,
     ) -> Result<(), acp::Error> {
+        let previous_state = self.attention_state();
         let language_registry = self.project.read(cx).languages().clone();
         let path_style = self.project.read(cx).path_style(cx);
         let id = update.tool_call_id.clone();
@@ -1610,6 +1637,7 @@ impl AcpThread {
         };
 
         self.resolve_locations(id, cx);
+        self.emit_status_changed_if_needed(previous_state, cx);
         Ok(())
     }
 
@@ -1777,6 +1805,7 @@ impl AcpThread {
         option_kind: acp::PermissionOptionKind,
         cx: &mut Context<Self>,
     ) {
+        let previous_state = self.attention_state();
         let Some((ix, call)) = self.tool_call_mut(&id) else {
             return;
         };
@@ -1800,6 +1829,7 @@ impl AcpThread {
         }
 
         cx.emit(AcpThreadEvent::EntryUpdated(ix));
+        self.emit_status_changed_if_needed(previous_state, cx);
     }
 
     pub fn plan(&self) -> &Plan {
@@ -1924,6 +1954,7 @@ impl AcpThread {
         cx: &mut Context<Self>,
         f: impl 'static + AsyncFnOnce(WeakEntity<Self>, &mut AsyncApp) -> Result<acp::PromptResponse>,
     ) -> BoxFuture<'static, Result<Option<acp::PromptResponse>>> {
+        let previous_state = self.attention_state();
         self.clear_completed_plan_entries(cx);
         self.had_error = false;
 
@@ -1939,6 +1970,7 @@ impl AcpThread {
                 tx.send(f(this, cx).await).ok();
             }),
         });
+        self.emit_status_changed_if_needed(previous_state, cx);
 
         cx.spawn(async move |this, cx| {
             let response = rx.await;
@@ -1947,6 +1979,7 @@ impl AcpThread {
                 .await?;
 
             this.update(cx, |this, cx| {
+                let previous_state = this.attention_state();
                 if this.parent_session_id.is_none() {
                     this.project
                         .update(cx, |project, cx| project.set_agent_location(None, cx));
@@ -1972,6 +2005,7 @@ impl AcpThread {
                     Ok(r) => {
                         if r.stop_reason == acp::StopReason::MaxTokens {
                             this.had_error = true;
+                            this.emit_status_changed_if_needed(previous_state, cx);
                             cx.emit(AcpThreadEvent::Error);
                             log::error!("Max tokens reached. Usage: {:?}", this.token_usage);
                             return Err(anyhow!("Max tokens reached"));
@@ -2018,11 +2052,13 @@ impl AcpThread {
                             }
                         }
 
+                        this.emit_status_changed_if_needed(previous_state, cx);
                         cx.emit(AcpThreadEvent::Stopped(r.stop_reason));
                         Ok(Some(r))
                     }
                     Err(e) => {
                         this.had_error = true;
+                        this.emit_status_changed_if_needed(previous_state, cx);
                         cx.emit(AcpThreadEvent::Error);
                         log::error!("Error in run turn: {:?}", e);
                         Err(e)
@@ -2034,12 +2070,14 @@ impl AcpThread {
     }
 
     pub fn cancel(&mut self, cx: &mut Context<Self>) -> Task<()> {
+        let previous_state = self.attention_state();
         let Some(turn) = self.running_turn.take() else {
             return Task::ready(());
         };
         self.connection.cancel(&self.session_id, cx);
 
         self.mark_pending_tools_as_canceled();
+        self.emit_status_changed_if_needed(previous_state, cx);
 
         // Wait for the send task to complete
         cx.background_spawn(turn.send_task)

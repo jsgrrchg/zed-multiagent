@@ -25,7 +25,7 @@ pub mod welcome;
 mod workspace_settings;
 
 pub use crate::notifications::NotificationFrame;
-pub use dock::Panel;
+pub use dock::{Panel, PanelButtonContextMenuAction};
 pub use multi_workspace::{
     DraggedSidebar, FocusWorkspaceSidebar, MultiWorkspace, MultiWorkspaceEvent,
     NewWorkspaceInWindow, NextWorkspaceInWindow, PreviousWorkspaceInWindow,
@@ -131,7 +131,8 @@ use std::{
 use task::{DebugScenario, SharedTaskContext, SpawnInTerminal};
 use theme::{ActiveTheme, GlobalTheme, SystemAppearance, ThemeSettings};
 pub use toolbar::{
-    PaneSearchBarCallbacks, Toolbar, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
+    PaneSearchBarCallbacks, PaneTabBarButtonCallbacks, Toolbar, ToolbarItemEvent,
+    ToolbarItemLocation, ToolbarItemView,
 };
 pub use ui;
 use ui::{Window, prelude::*};
@@ -10844,9 +10845,9 @@ mod tests {
             .detach();
         });
 
-        pane.read_with(cx, |pane, _| {
-            assert!(!pane.can_navigate_backward());
-            assert!(!pane.can_navigate_forward());
+        pane.read_with(cx, |pane, cx| {
+            assert!(!pane.can_navigate_backward(cx));
+            assert!(!pane.can_navigate_forward(cx));
         });
 
         item.update_in(cx, |item, _, cx| {
@@ -10856,9 +10857,9 @@ mod tests {
         // Toolbar must be notified to re-render the navigation buttons
         assert_eq!(*toolbar_notify_count.borrow(), 1);
 
-        pane.read_with(cx, |pane, _| {
-            assert!(pane.can_navigate_backward());
-            assert!(!pane.can_navigate_forward());
+        pane.read_with(cx, |pane, cx| {
+            assert!(pane.can_navigate_backward(cx));
+            assert!(!pane.can_navigate_forward(cx));
         });
 
         workspace
@@ -10869,9 +10870,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(*toolbar_notify_count.borrow(), 2);
-        pane.read_with(cx, |pane, _| {
-            assert!(!pane.can_navigate_backward());
-            assert!(pane.can_navigate_forward());
+        pane.read_with(cx, |pane, cx| {
+            assert!(!pane.can_navigate_backward(cx));
+            assert!(pane.can_navigate_forward(cx));
         });
     }
 

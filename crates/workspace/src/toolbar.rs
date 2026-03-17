@@ -16,6 +16,16 @@ pub struct PaneSearchBarCallbacks {
 
 impl Global for PaneSearchBarCallbacks {}
 
+pub struct PaneTabBarButtonCallbacks {
+    pub render_buttons: fn(
+        &mut crate::Pane,
+        &mut Window,
+        &mut Context<crate::Pane>,
+    ) -> (Option<AnyElement>, Option<AnyElement>),
+}
+
+impl Global for PaneTabBarButtonCallbacks {}
+
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ToolbarItemEvent {
     ChangeLocation(ToolbarItemLocation),

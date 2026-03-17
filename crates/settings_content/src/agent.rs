@@ -22,6 +22,40 @@ pub enum NewThreadLocation {
     NewWorktree,
 }
 
+/// How `agent::FocusComposer` should choose a composer surface.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusComposerRouting {
+    /// Prefer the currently focused surface, then fall back to other known surfaces.
+    #[default]
+    Auto,
+    /// Restrict routing to the surface that is currently focused.
+    CurrentSurface,
+    /// Route directly to the agent panel surface.
+    AgentPanel,
+}
+
+/// What `agent::FocusComposer` should do when the preferred route has no composer.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusComposerFallback {
+    /// Reopen or restore the last active composer if one can be found.
+    #[default]
+    RestoreLastActive,
+    /// Open the agent panel and focus an existing composer if possible.
+    OpenPanel,
+    /// Restore an existing workspace composer tab if one is available.
+    OpenAgentWorkspace,
+    /// Create a new thread if no composer can be restored.
+    NewThread,
+    /// Do nothing when no composer can be resolved.
+    Noop,
+}
+
 #[with_fallible_options]
 #[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema, MergeFrom, Debug, Default)]
 pub struct AgentSettingsContent {
@@ -76,6 +110,14 @@ pub struct AgentSettingsContent {
     ///
     /// Default: "local_project"
     pub new_thread_location: Option<NewThreadLocation>,
+    /// How `agent::FocusComposer` should pick a composer surface.
+    ///
+    /// Default: "auto"
+    pub focus_composer_routing: Option<FocusComposerRouting>,
+    /// Fallback behavior for `agent::FocusComposer` when no composer is available.
+    ///
+    /// Default: "restore_last_active"
+    pub focus_composer_fallback: Option<FocusComposerFallback>,
     /// The available agent profiles.
     pub profiles: Option<IndexMap<Arc<str>, AgentProfileContent>>,
     /// Where to show a popup notification when the agent is waiting for user input.

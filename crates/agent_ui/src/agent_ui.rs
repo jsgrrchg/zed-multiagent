@@ -7,6 +7,7 @@ mod agent_registry_ui;
 mod branch_names;
 mod buffer_codegen;
 mod completion_provider;
+mod composer_routing;
 mod config_options;
 pub(crate) mod connection_view;
 mod context;
@@ -40,6 +41,10 @@ mod ui;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use ::ui::{
+    ButtonCommon, Clickable, Color, ContextMenu, ContextMenuEntry, IconButton, IconName, IconSize,
+    PopoverMenu, Tooltip, h_flex,
+};
 use agent_client_protocol as acp;
 use agent_settings::{AgentProfileId, AgentSettings};
 use assistant_slash_command::SlashCommandRegistry;
@@ -47,7 +52,10 @@ use client::Client;
 use command_palette_hooks::CommandPaletteFilter;
 use feature_flags::{AgentV2FeatureFlag, FeatureFlagAppExt as _};
 use fs::Fs;
-use gpui::{Action, App, Context, Entity, SharedString, Window, actions};
+use gpui::{
+    Action, App, Context, Entity, IntoElement, ParentElement, SharedString, Styled, Window, actions,
+};
+use itertools::Itertools;
 use language::{
     LanguageRegistry,
     language_settings::{AllLanguageSettings, EditPredictionProvider},
@@ -56,12 +64,16 @@ use language_model::{
     ConfiguredModel, LanguageModelId, LanguageModelProviderId, LanguageModelRegistry,
 };
 use project::DisableAiSettings;
+use project::{
+    ExternalAgentServerName,
+    agent_server_store::{CLAUDE_AGENT_NAME, CODEX_NAME, GEMINI_NAME},
+};
 use prompt_store::PromptBuilder;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{LanguageModelSelection, Settings as _, SettingsStore};
 use std::any::TypeId;
-use workspace::Workspace;
+use workspace::{MultiWorkspace, ToggleWorkspaceSidebar, Workspace, multi_workspace_enabled};
 
 use crate::agent_configuration::{ConfigureContextServerModal, ManageProfilesModal};
 pub use crate::agent_panel::{
@@ -83,6 +95,10 @@ use zed_actions;
 actions!(
     agent,
     [
+        /// Opens the current agent workspace tab, or creates one if none exists.
+        OpenAgentWorkspace,
+        /// Opens and focuses the legacy agent panel.
+        OpenAgentPanel,
         /// Creates a new text-based conversation thread.
         NewTextThread,
         /// Toggles the menu to create new agent threads.
@@ -378,10 +394,14 @@ pub fn init(
     agent_panel::init(cx);
     context_server_configuration::init(language_registry.clone(), fs.clone(), cx);
     TextThreadEditor::init(cx);
+    workspace::register_serializable_item::<connection_view::AgentThreadItem>(cx);
 
     register_slash_commands(cx);
     inline_assistant::init(fs.clone(), prompt_builder.clone(), cx);
     terminal_inline_assistant::init(fs.clone(), prompt_builder, cx);
+    cx.set_global(workspace::PaneTabBarButtonCallbacks {
+        render_buttons: render_workspace_agent_tab_bar_buttons,
+    });
     cx.observe_new(move |workspace, window, cx| {
         ConfigureContextServerModal::register(workspace, language_registry.clone(), window, cx)
     })
@@ -434,6 +454,296 @@ pub fn init(
         update_command_palette_filter(cx);
     })
     .detach();
+}
+
+fn render_workspace_agent_tab_bar_buttons(
+    _pane: &mut workspace::Pane,
+    window: &mut Window,
+    cx: &mut Context<workspace::Pane>,
+) -> (Option<gpui::AnyElement>, Option<gpui::AnyElement>) {
+    if !AgentSettings::get_global(cx).enabled(cx) {
+        return (None, None);
+    }
+
+    let pane_id = cx.entity_id().as_u64();
+    let agent_menu_id = format!("workspace-agent-menu-{pane_id}");
+    let agent_button_id = format!("workspace-agent-button-{pane_id}");
+    let new_thread_button_id = format!("workspace-agent-new-thread-{pane_id}");
+    let sidebar_button_id = format!("workspace-agent-sidebar-{pane_id}");
+    let options_menu_id = format!("workspace-agent-options-menu-{pane_id}");
+    let options_button_id = format!("workspace-agent-options-button-{pane_id}");
+
+    let show_sidebar_button = multi_workspace_enabled(cx);
+    let sidebar_icon = if crate::agent_panel::sidebar_is_open(window, cx) {
+        IconName::ThreadsSidebarLeftOpen
+    } else {
+        IconName::ThreadsSidebarLeftClosed
+    };
+
+    let right_children = h_flex()
+        .gap_1()
+        .child(
+            PopoverMenu::new(agent_menu_id)
+                .trigger_with_tooltip(
+                    IconButton::new(agent_button_id, IconName::ZedAssistant)
+                        .icon_size(IconSize::Small),
+                    Tooltip::text("Agent"),
+                )
+                .menu(|window, cx| {
+                    Some(ContextMenu::build(window, cx, |menu, _, _| {
+                        menu.action("Open Agent Workspace", OpenAgentWorkspace.boxed_clone())
+                            .action("New Agent Thread", NewThread.boxed_clone())
+                            .action("New Text Thread", NewTextThread.boxed_clone())
+                            .separator()
+                            .action("History", OpenHistory.boxed_clone())
+                            .action("Settings", zed_actions::agent::OpenSettings.boxed_clone())
+                    }))
+                }),
+        )
+        .child(
+            PopoverMenu::new(format!("workspace-agent-new-thread-menu-{pane_id}"))
+                .trigger_with_tooltip(
+                    IconButton::new(new_thread_button_id, IconName::Plus)
+                        .icon_size(IconSize::Small),
+                    |_window, cx| Tooltip::for_action("New Agent Thread", &NewThread, cx),
+                )
+                .menu(build_workspace_new_thread_menu),
+        );
+    let right_children = if show_sidebar_button {
+        right_children.child(
+            IconButton::new(sidebar_button_id, sidebar_icon)
+                .icon_size(IconSize::Small)
+                .tooltip(|_window, cx| {
+                    Tooltip::for_action("Toggle Threads Sidebar", &ToggleWorkspaceSidebar, cx)
+                })
+                .on_click(|_, window: &mut Window, cx| {
+                    window.dispatch_action(ToggleWorkspaceSidebar.boxed_clone(), cx);
+                }),
+        )
+    } else {
+        right_children
+    };
+    let right_children = right_children
+        .child(
+            PopoverMenu::new(options_menu_id)
+                .trigger_with_tooltip(
+                    IconButton::new(options_button_id, IconName::Ellipsis)
+                        .icon_size(IconSize::Small),
+                    Tooltip::text("Agent Options"),
+                )
+                .menu(move |window, cx| {
+                    Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                        menu = menu
+                            .action("History", OpenHistory.boxed_clone())
+                            .action("Settings", zed_actions::agent::OpenSettings.boxed_clone())
+                            .separator()
+                            .action(
+                                "Rules",
+                                zed_actions::assistant::OpenRulesLibrary::default().boxed_clone(),
+                            )
+                            .action("Profiles", ManageProfiles::default().boxed_clone())
+                            .separator()
+                            .action("Add More Agents", Box::new(zed_actions::AcpRegistry));
+
+                        if show_sidebar_button {
+                            menu = menu.separator().action(
+                                "Toggle Threads Sidebar",
+                                ToggleWorkspaceSidebar.boxed_clone(),
+                            );
+                        }
+
+                        menu
+                    }))
+                }),
+        )
+        .into_any_element()
+        .into();
+
+    (None, right_children)
+}
+
+fn build_workspace_new_thread_menu(
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<ContextMenu>> {
+    let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
+    let workspace = multi_workspace.read(cx).workspace().clone();
+    let is_via_collab = workspace.read(cx).project().read(cx).is_via_collab();
+    let agent_server_store = workspace
+        .read(cx)
+        .project()
+        .read(cx)
+        .agent_server_store()
+        .clone();
+
+    Some(ContextMenu::build(window, cx, move |menu, _window, cx| {
+        let registry_store = project::AgentRegistryStore::try_global(cx);
+        let registry_store_ref = registry_store.as_ref().map(|store| store.read(cx));
+
+        struct AgentMenuItem {
+            id: ExternalAgentServerName,
+            display_name: SharedString,
+        }
+
+        let agent_server_store = agent_server_store.read(cx);
+        let agent_items = agent_server_store
+            .external_agents()
+            .map(|name| {
+                let display_name = agent_server_store
+                    .agent_display_name(name)
+                    .or_else(|| {
+                        registry_store_ref
+                            .as_ref()
+                            .and_then(|store| store.agent(name.0.as_ref()))
+                            .map(|agent| agent.name().clone())
+                    })
+                    .unwrap_or_else(|| name.0.clone());
+                AgentMenuItem {
+                    id: name.clone(),
+                    display_name,
+                }
+            })
+            .sorted_unstable_by_key(|item| item.display_name.to_lowercase())
+            .collect::<Vec<_>>();
+
+        let previous_built_in_ids: &[ExternalAgentServerName] = &[
+            CLAUDE_AGENT_NAME.into(),
+            CODEX_NAME.into(),
+            GEMINI_NAME.into(),
+        ];
+        let promoted_items = previous_built_in_ids
+            .iter()
+            .filter(|id| !agent_server_store.external_agents.contains_key(*id))
+            .filter_map(|name| {
+                let display_name = registry_store_ref
+                    .as_ref()
+                    .and_then(|store| store.agent(name.0.as_ref()))
+                    .map(|agent| agent.name().clone())?;
+                Some((name.clone(), display_name))
+            })
+            .sorted_unstable_by_key(|(_, display_name)| display_name.to_lowercase())
+            .collect::<Vec<_>>();
+
+        let mut menu = menu
+            .item(
+                ContextMenuEntry::new("Zed Agent")
+                    .icon(IconName::ZedAgent)
+                    .icon_color(Color::Muted)
+                    .handler(move |window, cx| {
+                        window.dispatch_action(
+                            Box::new(NewExternalAgentThread {
+                                agent: Some(Agent::NativeAgent),
+                            }),
+                            cx,
+                        );
+                    }),
+            )
+            .item(
+                ContextMenuEntry::new("Text Thread")
+                    .action(NewTextThread.boxed_clone())
+                    .icon(IconName::TextThread)
+                    .icon_color(Color::Muted)
+                    .handler(move |window, cx| {
+                        window.dispatch_action(NewTextThread.boxed_clone(), cx);
+                    }),
+            )
+            .separator()
+            .header("External Agents");
+
+        for item in &agent_items {
+            let mut entry = ContextMenuEntry::new(item.display_name.clone());
+
+            let icon_path = agent_server_store.agent_icon(&item.id).or_else(|| {
+                registry_store_ref
+                    .as_ref()
+                    .and_then(|store| store.agent(item.id.0.as_str()))
+                    .and_then(|agent| agent.icon_path().cloned())
+            });
+
+            entry = if let Some(icon_path) = icon_path {
+                entry.custom_icon_svg(icon_path)
+            } else {
+                entry.icon(IconName::Sparkle)
+            };
+
+            menu = menu.item(
+                entry
+                    .icon_color(Color::Muted)
+                    .disabled(is_via_collab)
+                    .handler({
+                        let agent_id = item.id.clone();
+                        move |window, cx| {
+                            window.dispatch_action(
+                                Box::new(NewExternalAgentThread {
+                                    agent: Some(Agent::Custom {
+                                        name: agent_id.0.clone(),
+                                    }),
+                                }),
+                                cx,
+                            );
+                        }
+                    }),
+            );
+        }
+
+        for (agent_id, display_name) in &promoted_items {
+            let mut entry = ContextMenuEntry::new(display_name.clone());
+
+            let icon_path = registry_store_ref
+                .as_ref()
+                .and_then(|store| store.agent(agent_id.0.as_str()))
+                .and_then(|agent| agent.icon_path().cloned());
+
+            entry = if let Some(icon_path) = icon_path {
+                entry.custom_icon_svg(icon_path)
+            } else {
+                entry.icon(IconName::Sparkle)
+            };
+
+            menu = menu.item(
+                entry
+                    .icon_color(Color::Muted)
+                    .disabled(is_via_collab)
+                    .handler({
+                        let agent_id = agent_id.clone();
+                        move |window, cx| {
+                            let fs = <dyn fs::Fs>::global(cx);
+                            let agent_id_string = agent_id.to_string();
+                            settings::update_settings_file(fs, cx, move |settings, _| {
+                                let agent_servers = settings.agent_servers.get_or_insert_default();
+                                agent_servers.entry(agent_id_string).or_insert_with(|| {
+                                    settings::CustomAgentServerSettings::Registry {
+                                        default_mode: None,
+                                        default_model: None,
+                                        env: Default::default(),
+                                        favorite_models: Vec::new(),
+                                        default_config_options: Default::default(),
+                                        favorite_config_option_values: Default::default(),
+                                    }
+                                });
+                            });
+                            window.dispatch_action(
+                                Box::new(NewExternalAgentThread {
+                                    agent: Some(Agent::Custom {
+                                        name: agent_id.0.clone(),
+                                    }),
+                                }),
+                                cx,
+                            );
+                        }
+                    }),
+            );
+        }
+
+        menu.item(
+            ContextMenuEntry::new("Add More Agents")
+                .icon(IconName::Plus)
+                .icon_color(Color::Muted)
+                .handler(|window, cx| {
+                    window.dispatch_action(Box::new(zed_actions::AcpRegistry), cx)
+                }),
+        )
+    }))
 }
 
 fn update_command_palette_filter(cx: &mut App) {
@@ -657,6 +967,8 @@ mod tests {
             tool_permissions: Default::default(),
             show_turn_stats: false,
             new_thread_location: Default::default(),
+            focus_composer_routing: Default::default(),
+            focus_composer_fallback: Default::default(),
         };
 
         cx.update(|cx| {

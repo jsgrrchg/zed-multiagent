@@ -374,6 +374,10 @@ impl AgentConnection for AcpConnection {
         self.telemetry_id.clone()
     }
 
+    fn display_name(&self) -> SharedString {
+        self.display_name.clone()
+    }
+
     fn new_session(
         self: Rc<Self>,
         project: Entity<Project>,
