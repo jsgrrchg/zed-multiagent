@@ -24,9 +24,7 @@ use db::{
     sqlez_macros::sql,
 };
 use editor::scroll::Autoscroll;
-use editor::{
-    Editor, EditorEvent, EditorMode, MultiBuffer, PathKey, SelectionEffects, SizingBehavior,
-};
+use editor::{Editor, EditorEvent, EditorMode, MultiBuffer, SelectionEffects, SizingBehavior};
 use feature_flags::{AgentSharingFeatureFlag, AgentV2FeatureFlag, FeatureFlagAppExt as _};
 use file_icons::FileIcons;
 use fs::Fs;
@@ -431,13 +429,13 @@ impl workspace::Item for AgentThreadItem {
 
     fn handle_drop(
         &self,
-        _active_pane: &workspace::Pane,
+        active_pane: &workspace::Pane,
         dropped: &dyn Any,
         window: &mut Window,
         cx: &mut App,
     ) -> bool {
         self.connection_view.update(cx, |connection_view, cx| {
-            connection_view.handle_composer_drop(dropped, window, cx)
+            connection_view.handle_composer_drop(Some(active_pane), dropped, window, cx)
         })
     }
 
@@ -3063,8 +3061,27 @@ impl ConnectionView {
         })
     }
 
+    fn project_paths_for_dragged_tab(
+        &self,
+        active_pane: Option<&workspace::Pane>,
+        tab: &DraggedTab,
+        cx: &App,
+    ) -> Vec<project::ProjectPath> {
+        let item = active_pane
+            .and_then(|pane| {
+                pane.index_for_item_id(tab.item.item_id())
+                    .and_then(|ix| pane.item_for_index(ix))
+            })
+            .or_else(|| tab.pane.read(cx).item_for_index(tab.ix));
+
+        item.and_then(|item| item.project_path(cx))
+            .into_iter()
+            .collect()
+    }
+
     fn handle_composer_drop(
         &mut self,
+        active_pane: Option<&workspace::Pane>,
         dropped: &dyn Any,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3074,13 +3091,7 @@ impl ConnectionView {
                 return false;
             }
 
-            let project_paths = tab
-                .pane
-                .read(cx)
-                .item_for_index(tab.ix)
-                .and_then(|item| item.project_path(cx))
-                .into_iter()
-                .collect::<Vec<_>>();
+            let project_paths = self.project_paths_for_dragged_tab(active_pane, tab, cx);
             self.handle_project_paths_drop(project_paths, vec![], window, cx);
             return true;
         }
@@ -3179,15 +3190,15 @@ impl ConnectionView {
                 }
             })
             .on_drop(cx.listener(move |this, tab: &DraggedTab, window, cx| {
-                this.handle_composer_drop(tab, window, cx);
+                this.handle_composer_drop(None, tab, window, cx);
             }))
             .on_drop(
                 cx.listener(move |this, selection: &DraggedSelection, window, cx| {
-                    this.handle_composer_drop(selection, window, cx);
+                    this.handle_composer_drop(None, selection, window, cx);
                 }),
             )
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
-                this.handle_composer_drop(paths, window, cx);
+                this.handle_composer_drop(None, paths, window, cx);
             }))
     }
 

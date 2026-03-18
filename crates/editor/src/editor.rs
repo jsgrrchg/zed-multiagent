@@ -265,6 +265,7 @@ pub type RenderDiffHunkControlsFn = Arc<
         &DiffHunkStatus,
         Range<Anchor>,
         bool,
+        Option<UnifiedInlineMetadata>,
         Pixels,
         &Entity<Editor>,
         &mut Window,
@@ -312,6 +313,23 @@ impl Navigated {
     }
 }
 
+/// Metadata for a diff hunk in unified inline review mode.
+/// When present, indicates this hunk belongs to a specific review source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedInlineChunkSource {
+    pub source_id: multi_buffer::ReviewSourceId,
+    pub hunk_ranges: Vec<Range<Anchor>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedInlineMetadata {
+    pub source_id: multi_buffer::ReviewSourceId,
+    pub source_color: gpui::Hsla,
+    pub has_conflict: bool,
+    pub chunk_id: multi_buffer::UnifiedReviewChunkId,
+    pub chunk_sources: Vec<UnifiedInlineChunkSource>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DisplayDiffHunk {
     Folded {
@@ -324,6 +342,7 @@ enum DisplayDiffHunk {
         multi_buffer_range: Range<Anchor>,
         status: DiffHunkStatus,
         word_diffs: Vec<Range<MultiBufferOffset>>,
+        unified_inline: Option<UnifiedInlineMetadata>,
     },
 }
 
@@ -27296,8 +27315,9 @@ impl EditorSnapshot {
     ) -> impl 'a + Iterator<Item = DisplayDiffHunk> {
         let buffer_start = DisplayPoint::new(display_rows.start, 0).to_point(self);
         let buffer_end = DisplayPoint::new(display_rows.end, 0).to_point(self);
+        let buffer_snapshot = self.buffer_snapshot();
 
-        self.buffer_snapshot()
+        buffer_snapshot
             .diff_hunks_in_range(buffer_start..buffer_end)
             .filter_map(|hunk| {
                 if folded_buffers.contains(&hunk.buffer_id)
@@ -27309,7 +27329,7 @@ impl EditorSnapshot {
                 let hunk_start_point = Point::new(hunk.row_range.start.0, 0);
                 let hunk_end_point = if hunk.row_range.end > hunk.row_range.start {
                     let last_row = MultiBufferRow(hunk.row_range.end.0 - 1);
-                    let line_len = self.buffer_snapshot().line_len(last_row);
+                    let line_len = buffer_snapshot.line_len(last_row);
                     Point::new(last_row.0, line_len)
                 } else {
                     Point::new(hunk.row_range.end.0, 0)
@@ -27340,6 +27360,55 @@ impl EditorSnapshot {
                             hunk.buffer_range,
                         ),
                         is_created_file,
+                        unified_inline: hunk.unified_review.as_ref().map(|review| {
+                            let chunk_sources = buffer_snapshot
+                                .unified_review_chunk_by_id(review.chunk_id)
+                                .map(|chunk| {
+                                    let mut hunk_ranges_by_source = HashMap::<
+                                        multi_buffer::ReviewSourceId,
+                                        Vec<Range<Anchor>>,
+                                    >::default();
+                                    for chunk_hunk in &chunk.hunks {
+                                        hunk_ranges_by_source
+                                            .entry(chunk_hunk.source_id.clone())
+                                            .or_default()
+                                            .push(chunk_hunk.multi_buffer_range());
+                                    }
+
+                                    let mut chunk_sources = hunk_ranges_by_source
+                                        .into_iter()
+                                        .map(|(source_id, mut hunk_ranges)| {
+                                            hunk_ranges.sort_by_key(|range| {
+                                                range.start.to_point(buffer_snapshot)
+                                            });
+                                            UnifiedInlineChunkSource {
+                                                source_id,
+                                                hunk_ranges,
+                                            }
+                                        })
+                                        .collect::<Vec<_>>();
+                                    chunk_sources.sort_by(|left, right| {
+                                        left.hunk_ranges
+                                            .first()
+                                            .map(|range| range.start.to_point(buffer_snapshot))
+                                            .cmp(&right
+                                                .hunk_ranges
+                                                .first()
+                                                .map(|range| range.start.to_point(buffer_snapshot)))
+                                            .then_with(|| left.source_id.0.cmp(&right.source_id.0))
+                                    });
+                                    chunk_sources
+                                })
+                                .unwrap_or_default();
+
+                            UnifiedInlineMetadata {
+                                source_id: review.source_id.clone(),
+                                source_color: review.source_color,
+                                has_conflict: review.has_conflict,
+                                chunk_id: review.chunk_id,
+                                chunk_sources,
+                            }
+                        }),
                     }
                 };
 
@@ -28827,6 +28896,7 @@ fn render_diff_hunk_controls(
     status: &DiffHunkStatus,
     hunk_range: Range<Anchor>,
     is_created_file: bool,
+    _unified_inline: Option<UnifiedInlineMetadata>,
     line_height: Pixels,
     editor: &Entity<Editor>,
     _window: &mut Window,

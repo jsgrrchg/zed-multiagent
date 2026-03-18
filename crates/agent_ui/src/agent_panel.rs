@@ -8923,6 +8923,143 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_workspace_agent_tab_consumes_same_pane_file_tab_drop(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_flags(true, vec!["agent-v2".to_string()]);
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                "src": {
+                    "main.rs": "fn main() {}\n"
+                }
+            }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let buffer_path = project
+            .read_with(cx, |project, cx| {
+                project.find_project_path("project/src/main.rs", cx)
+            })
+            .expect("project path should exist");
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .expect("workspace should exist");
+
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let text_thread_store = cx.new(|cx| TextThreadStore::fake(project.clone(), cx));
+            let panel =
+                cx.new(|cx| AgentPanel::new(workspace, text_thread_store, None, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_or_focus_workspace_agent_thread(window, cx);
+        });
+        cx.run_until_parked();
+
+        let workspace_pane =
+            workspace.read_with(&cx, |workspace, _cx| workspace.active_pane().clone());
+
+        let buffer = project
+            .update(&mut cx, |project, cx| {
+                project.open_buffer(buffer_path.clone(), cx)
+            })
+            .await
+            .expect("buffer should open");
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace_pane.update_in(&mut cx, |pane, window, cx| {
+            assert_eq!(
+                pane.items_len(),
+                2,
+                "pane should contain agent tab and editor tab"
+            );
+            assert!(
+                pane.item_for_index(0)
+                    .and_then(|item| item.downcast::<AgentThreadItem>())
+                    .is_some(),
+                "agent thread item should remain the first tab",
+            );
+            assert!(
+                pane.item_for_index(1)
+                    .and_then(|item| item.downcast::<Editor>())
+                    .is_some(),
+                "editor should be the second tab before the drop",
+            );
+
+            pane.activate_item(0, true, true, window, cx);
+
+            let dragged_tab = DraggedTab {
+                pane: workspace_pane.clone(),
+                item: pane
+                    .item_for_index(1)
+                    .expect("editor tab should exist")
+                    .boxed_clone(),
+                ix: 1,
+                detail: 0,
+                is_active: false,
+            };
+
+            pane.handle_tab_drop(&dragged_tab, pane.active_item_index(), true, window, cx);
+        });
+        cx.run_until_parked();
+
+        workspace_pane.read_with(&cx, |pane, cx| {
+            assert_eq!(pane.items_len(), 2, "drop should not move or close tabs");
+            assert_eq!(
+                pane.active_item_index(),
+                0,
+                "agent tab should stay active after consuming the drop",
+            );
+            assert!(
+                pane.item_for_index(0)
+                    .and_then(|item| item.downcast::<AgentThreadItem>())
+                    .is_some(),
+                "agent thread item should still be the first tab after the drop",
+            );
+            assert!(
+                pane.item_for_index(1)
+                    .and_then(|item| item.downcast::<Editor>())
+                    .is_some(),
+                "editor tab should remain in place after the drop",
+            );
+
+            let session_id = pane
+                .item_for_index(0)
+                .and_then(|item| item.downcast::<AgentThreadItem>())
+                .map(|item| item.read(cx).connection_view())
+                .and_then(|connection_view| connection_view.read(cx).item_session_id(cx));
+            assert!(
+                session_id.is_some(),
+                "agent tab should still resolve to the thread"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_closing_active_tab_activates_neighbor(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
 
@@ -9749,7 +9886,7 @@ mod tests {
         cx.update(|_, cx| {
             let selected_thread = AgentDiff::global_for_test(cx)
                 .read(cx)
-                .selected_review_thread_for_editor(&editor.downgrade())
+                .selected_review_thread_for_editor(&editor.downgrade(), cx)
                 .expect("expected an explicitly selected source");
             assert_eq!(selected_thread.read(cx).session_id(), &session_id_b);
         });
@@ -9778,7 +9915,7 @@ mod tests {
         cx.update(|_, cx| {
             let selected_thread = AgentDiff::global_for_test(cx)
                 .read(cx)
-                .selected_review_thread_for_editor(&editor.downgrade())
+                .selected_review_thread_for_editor(&editor.downgrade(), cx)
                 .expect("switching tabs should preserve the selected inline source");
             assert_eq!(selected_thread.read(cx).session_id(), &session_id_b);
         });

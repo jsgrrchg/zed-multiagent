@@ -5,6 +5,7 @@ use editor::actions::OpenExcerpts;
 use crate::StartThreadIn;
 use gpui::{Corner, DragMoveEvent, EntityId, List, MouseButton, MouseDownEvent};
 use language_model::{LanguageModelEffortLevel, Speed};
+use project::ProjectItem;
 use settings::update_settings_file;
 use ui::{ButtonLike, SplitButton, SplitButtonStyle, Tab};
 use workspace::SERIALIZATION_THROTTLE_TIME;
@@ -1788,17 +1789,26 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let thread = &self.thread;
-
-        let Some(diff) =
-            AgentDiffPane::deploy(thread.clone(), self.workspace.clone(), window, cx).log_err()
-        else {
+        let Some(project_path) = buffer.read(cx).project_path(cx) else {
             return;
         };
 
-        diff.update(cx, |diff, cx| {
-            diff.move_to_path(PathKey::for_buffer(buffer, cx), window, cx)
-        })
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace
+                    .open_path(project_path, None, true, window, cx)
+                    .detach_and_log_err(cx);
+            })
+            .ok();
+    }
+
+    pub fn open_agent_diff(
+        &mut self,
+        _: &OpenAgentDiff,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        AgentDiffPane::deploy(self.thread.clone(), self.workspace.clone(), window, cx).log_err();
     }
 
     // thread stuff
@@ -2660,8 +2670,8 @@ impl ThreadView {
                                     )
                                 }
                             })
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                window.dispatch_action(OpenAgentDiff.boxed_clone(), cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_agent_diff(&OpenAgentDiff, window, cx);
                             })),
                     )
                     .child(Divider::vertical().color(DividerColor::Border))
@@ -7953,6 +7963,7 @@ impl Render for ThreadView {
             .on_action(cx.listener(Self::keep_all))
             .on_action(cx.listener(Self::reject_all))
             .on_action(cx.listener(Self::undo_last_reject))
+            .on_action(cx.listener(Self::open_agent_diff))
             .on_action(cx.listener(Self::allow_always))
             .on_action(cx.listener(Self::allow_once))
             .on_action(cx.listener(Self::reject_once))

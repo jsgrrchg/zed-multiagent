@@ -34,7 +34,7 @@ use crate::{
     },
 };
 use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
-use collections::{BTreeMap, HashMap};
+use collections::{BTreeMap, HashMap, HashSet};
 use feature_flags::{DiffReviewFeatureFlag, FeatureFlagAppExt as _};
 use file_icons::FileIcons;
 use git::{Oid, blame::BlameEntry, commit::ParsedCommitMessage, status::FileStatus};
@@ -5663,6 +5663,8 @@ impl EditorElement {
 
         let mut controls = vec![];
         let mut control_bounds = vec![];
+        let mut rendered_unified_chunk_controls = HashSet::default();
+        let mut control_offset_by_row = HashMap::<DisplayRow, Pixels>::default();
 
         let active_rows = [hovered_diff_hunk_row, newest_cursor_row];
 
@@ -5672,6 +5674,7 @@ impl EditorElement {
                 multi_buffer_range,
                 status,
                 is_created_file,
+                unified_inline,
                 ..
             } = &hunk
             {
@@ -5708,10 +5711,16 @@ impl EditorElement {
                     continue;
                 }
 
-                if active_rows
+                let active_row = active_rows
                     .iter()
-                    .any(|row| row.is_some_and(|row| display_row_range.contains(&row)))
-                {
+                    .find_map(|row| row.filter(|row| display_row_range.contains(row)));
+                if active_row.is_some() {
+                    if let Some(unified_inline) = unified_inline.as_ref() {
+                        if !rendered_unified_chunk_controls.insert(unified_inline.chunk_id) {
+                            continue;
+                        }
+                    }
+
                     let hunk_start_y: Pixels = (display_row_range.start.as_f64()
                         * ScrollPixelOffset::from(line_height)
                         + ScrollPixelOffset::from(text_hitbox.bounds.top())
@@ -5734,6 +5743,7 @@ impl EditorElement {
                         status,
                         multi_buffer_range.clone(),
                         *is_created_file,
+                        unified_inline.clone(),
                         line_height,
                         &editor,
                         window,
@@ -5742,13 +5752,21 @@ impl EditorElement {
                     let size =
                         element.layout_as_root(size(px(100.0), line_height).into(), window, cx);
 
-                    let x = text_hitbox.bounds.right() - right_margin - px(10.) - size.width;
+                    let row_offset = control_offset_by_row
+                        .entry(display_row_range.start)
+                        .or_insert(px(0.));
+                    let x = text_hitbox.bounds.right()
+                        - right_margin
+                        - px(10.)
+                        - size.width
+                        - *row_offset;
 
                     if x < text_hitbox.bounds.left() {
                         continue;
                     }
 
                     let bounds = Bounds::new(gpui::Point::new(x, y), size);
+                    *row_offset += size.width + px(8.);
                     control_bounds.push((display_row_range.start, bounds));
 
                     window.with_absolute_element_offset(gpui::Point::new(x, y), |window| {
@@ -6243,22 +6261,32 @@ impl EditorElement {
                     DisplayDiffHunk::Unfolded {
                         status,
                         display_row_range,
+                        unified_inline,
                         ..
                     } => hitbox.as_ref().map(|hunk_hitbox| {
-                        let color = match split_side {
-                            Some(SplitSide::Left) => cx.theme().colors().version_control_deleted,
-                            Some(SplitSide::Right) => cx.theme().colors().version_control_added,
-                            None => match status.kind {
-                                DiffHunkStatusKind::Added => {
-                                    cx.theme().colors().version_control_added
-                                }
-                                DiffHunkStatusKind::Modified => {
-                                    cx.theme().colors().version_control_modified
-                                }
-                                DiffHunkStatusKind::Deleted => {
+                        let color = if unified_inline
+                            .as_ref()
+                            .is_some_and(|meta| meta.has_conflict)
+                        {
+                            cx.theme().status().warning_background.opacity(0.6)
+                        } else {
+                            match split_side {
+                                Some(SplitSide::Left) => {
                                     cx.theme().colors().version_control_deleted
                                 }
-                            },
+                                Some(SplitSide::Right) => cx.theme().colors().version_control_added,
+                                None => match status.kind {
+                                    DiffHunkStatusKind::Added => {
+                                        cx.theme().colors().version_control_added
+                                    }
+                                    DiffHunkStatusKind::Modified => {
+                                        cx.theme().colors().version_control_modified
+                                    }
+                                    DiffHunkStatusKind::Deleted => {
+                                        cx.theme().colors().version_control_deleted
+                                    }
+                                },
+                            }
                         };
                         match status.kind {
                             DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (

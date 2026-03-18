@@ -5290,3 +5290,124 @@ fn test_cannot_seek_backward_after_excerpt_replacement(cx: &mut TestAppContext) 
         snapshot.summaries_for_anchors::<Point, _>(&[anchor_in_e_b2, anchor_in_e_b3]);
     });
 }
+
+/// Reproduces the crash scenario: buffer has a SingleSource diff active,
+/// then transitions to unified review mode (review_diffs), and the buffer
+/// is edited again. Before the fix, stale review_diffs snapshots combined
+/// with the leftover SingleSource diff subscription would cause a panic
+/// during sync_from_buffer_changes.
+#[gpui::test]
+async fn test_transition_from_single_diff_to_unified_review_with_edit(cx: &mut TestAppContext) {
+    let base_text = "abc\ndef\nghi\n";
+    let buffer = cx.new(|cx| Buffer::local(base_text, cx));
+    let buffer_id = buffer.read_with(cx, |b, _| b.remote_id());
+
+    // Agent A edits the buffer (changes "def" → "dEf").
+    buffer.update(cx, |buffer, cx| {
+        buffer
+            .edit([(text::Point::new(1, 1)..text::Point::new(1, 2), "E")], None, cx)
+            .unwrap();
+    });
+
+    // Create diff_a against the original base text (simulating agent A's review diff).
+    let diff_a = cx.new(|cx| {
+        BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
+    });
+    cx.run_until_parked();
+
+    let multibuffer = cx.new(|cx| {
+        let mut mb = MultiBuffer::singleton(buffer.clone(), cx);
+        // Simulate SingleSource path: add_diff sets up a DiffState subscription.
+        mb.add_diff(diff_a.clone(), cx);
+        mb
+    });
+
+    // Verify the diff is active.
+    let snapshot = multibuffer.read_with(cx, |mb, cx| mb.snapshot(cx));
+    assert!(snapshot.diffs.contains_key(&buffer_id));
+
+    // Now simulate the transition to unified review mode:
+    // 1. Remove the old SingleSource diff
+    // 2. Set up review_diffs with two sources
+
+    // Agent B also edits the buffer (prepends "intro\n").
+    buffer.update(cx, |buffer, cx| {
+        buffer
+            .edit(
+                [(text::Point::new(0, 0)..text::Point::new(0, 0), "intro\n")],
+                None,
+                cx,
+            )
+            .unwrap();
+    });
+
+    // Create diff_b against the same base text.
+    let diff_b = cx.new(|cx| {
+        BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
+    });
+    cx.run_until_parked();
+
+    let source_a = ReviewSourceId::new("thread_a");
+    let source_b = ReviewSourceId::new("thread_b");
+    let color_a = gpui::hsla(0.0, 0.8, 0.5, 1.0);
+    let color_b = gpui::hsla(0.6, 0.8, 0.5, 1.0);
+
+    multibuffer.update(cx, |mb, cx| {
+        // Remove SingleSource diff before entering unified mode.
+        mb.remove_diff(buffer_id);
+        mb.set_review_sources_for_buffer(
+            buffer_id,
+            vec![
+                (source_a.clone(), diff_a.clone(), true, color_a),
+                (source_b.clone(), diff_b.clone(), true, color_b),
+            ],
+            cx,
+        );
+    });
+
+    // Verify we're in unified review mode.
+    let snapshot = multibuffer.read_with(cx, |mb, cx| mb.snapshot(cx));
+    assert!(
+        !snapshot.diffs.contains_key(&buffer_id),
+        "old SingleSource diff should be removed"
+    );
+    assert!(
+        snapshot.review_diffs.contains_key(&buffer_id),
+        "review_diffs should be set"
+    );
+
+    // Now simulate the critical moment: a third edit arrives while in unified
+    // review mode. Before the fix, this would panic because
+    // sync_from_buffer_changes didn't refresh the review_diffs snapshots.
+    buffer.update(cx, |buffer, cx| {
+        buffer
+            .edit(
+                [(text::Point::new(3, 0)..text::Point::new(3, 0), "new_line\n")],
+                None,
+                cx,
+            )
+            .unwrap();
+    });
+
+    // Force a sync — this is where the crash would happen.
+    let snapshot = multibuffer.read_with(cx, |mb, cx| mb.snapshot(cx));
+
+    // If we get here without panicking, the fix works. Verify basic integrity.
+    let text = snapshot.text();
+    assert!(
+        text.contains("intro"),
+        "buffer edit from agent B should be present"
+    );
+    assert!(
+        text.contains("dEf"),
+        "buffer edit from agent A should be present"
+    );
+    assert!(
+        text.contains("new_line"),
+        "third edit should be present"
+    );
+    assert!(
+        snapshot.review_diffs.contains_key(&buffer_id),
+        "review_diffs should still be active after edit"
+    );
+}

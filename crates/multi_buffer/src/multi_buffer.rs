@@ -38,6 +38,7 @@ use std::{
     cell::{Cell, OnceCell, Ref, RefCell},
     cmp, fmt,
     future::Future,
+    hash::{DefaultHasher, Hash, Hasher},
     io,
     iter::{self, FromIterator},
     mem,
@@ -83,6 +84,9 @@ pub struct MultiBuffer {
     paths_by_excerpt: HashMap<ExcerptId, PathKey>,
     /// Mapping from buffer IDs to their diff states
     diffs: HashMap<BufferId, DiffState>,
+    /// Mapping from buffer IDs to their review diff sources for unified inline review.
+    /// Separate from `diffs` to avoid contaminating the normal diff path.
+    review_diffs: HashMap<BufferId, Vec<ReviewDiffEntry>>,
     subscriptions: Topic<MultiBufferOffset>,
     /// If true, the multi-buffer only contains a single [`Buffer`] and a single [`Excerpt`]
     singleton: bool,
@@ -151,6 +155,9 @@ pub struct MultiBufferDiffHunk {
     pub status: DiffHunkStatus,
     /// The word diffs for this hunk.
     pub word_diffs: Vec<Range<MultiBufferOffset>>,
+    /// Optional metadata for unified inline review mode.
+    /// When `Some`, this hunk belongs to a specific review source.
+    pub unified_review: Option<UnifiedReviewMetadata>,
 }
 
 impl MultiBufferDiffHunk {
@@ -168,6 +175,122 @@ impl MultiBufferDiffHunk {
         let start = Anchor::in_buffer(self.excerpt_id, self.buffer_range.start);
         let end = Anchor::in_buffer(self.excerpt_id, self.buffer_range.end);
         start..end
+    }
+}
+
+/// Identifier for a review source in unified inline review mode.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ReviewSourceId(pub Arc<str>);
+
+impl ReviewSourceId {
+    pub fn new(id: impl Into<Arc<str>>) -> Self {
+        Self(id.into())
+    }
+}
+
+impl std::fmt::Display for ReviewSourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnifiedReviewChunkId(pub u64);
+
+/// Metadata attached to a diff hunk in unified inline review mode.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedReviewMetadata {
+    pub source_id: ReviewSourceId,
+    pub source_color: gpui::Hsla,
+    pub has_conflict: bool,
+    pub conflicts_with: Vec<ReviewSourceId>,
+    pub chunk_id: UnifiedReviewChunkId,
+    pub control_row: MultiBufferRow,
+}
+
+/// A unified review hunk enriched with source metadata and conflict info.
+#[derive(Debug, Clone)]
+pub struct UnifiedReviewHunk {
+    pub source_id: ReviewSourceId,
+    pub source_color: gpui::Hsla,
+    pub row_range: Range<MultiBufferRow>,
+    pub buffer_id: BufferId,
+    pub buffer_range: Range<text::Anchor>,
+    pub excerpt_id: ExcerptId,
+    pub diff_base_byte_range: Range<BufferOffset>,
+    pub status: DiffHunkStatus,
+    pub has_conflict: bool,
+    pub conflicts_with: Vec<ReviewSourceId>,
+    pub word_diffs: Vec<Range<MultiBufferOffset>>,
+    pub chunk_id: UnifiedReviewChunkId,
+    pub control_row: MultiBufferRow,
+}
+
+impl UnifiedReviewHunk {
+    pub fn multi_buffer_range(&self) -> Range<Anchor> {
+        Anchor::range_in_buffer(self.excerpt_id, self.buffer_range.clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct UnifiedReviewChunk {
+    pub chunk_id: UnifiedReviewChunkId,
+    pub buffer_id: BufferId,
+    pub excerpt_id: ExcerptId,
+    pub row_range: Range<MultiBufferRow>,
+    pub control_row: MultiBufferRow,
+    pub has_conflict: bool,
+    pub conflicts_with: Vec<ReviewSourceId>,
+    pub hunks: Vec<UnifiedReviewHunk>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UnifiedReviewProjection {
+    hunks: Vec<UnifiedReviewHunk>,
+    chunks: Vec<UnifiedReviewChunk>,
+    hunks_by_excerpt: HashMap<ExcerptId, Vec<usize>>,
+    chunk_index: HashMap<UnifiedReviewChunkId, usize>,
+}
+
+impl UnifiedReviewProjection {
+    fn filter_hunks(&self, query_rows: Range<MultiBufferRow>) -> Vec<UnifiedReviewHunk> {
+        self.hunks
+            .iter()
+            .filter(|hunk| Self::rows_overlap(&hunk.row_range, &query_rows))
+            .cloned()
+            .collect()
+    }
+
+    fn filter_chunks(&self, query_rows: Range<MultiBufferRow>) -> Vec<UnifiedReviewChunk> {
+        self.chunks
+            .iter()
+            .filter(|chunk| {
+                chunk
+                    .hunks
+                    .iter()
+                    .any(|hunk| Self::rows_overlap(&hunk.row_range, &query_rows))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn chunk(&self, chunk_id: UnifiedReviewChunkId) -> Option<&UnifiedReviewChunk> {
+        self.chunk_index.get(&chunk_id).map(|index| &self.chunks[*index])
+    }
+
+    fn rows_overlap(
+        row_range: &Range<MultiBufferRow>,
+        query_rows: &Range<MultiBufferRow>,
+    ) -> bool {
+        if query_rows.start >= query_rows.end {
+            return false;
+        }
+
+        if row_range.start == row_range.end {
+            return row_range.start >= query_rows.start && row_range.start < query_rows.end;
+        }
+
+        row_range.start < query_rows.end && query_rows.start < row_range.end
     }
 }
 
@@ -552,6 +675,34 @@ impl std::ops::Deref for DiffStateSnapshot {
     }
 }
 
+/// Entry for a single review source's diff in unified inline review.
+struct ReviewDiffEntry {
+    source_id: ReviewSourceId,
+    diff: Entity<BufferDiff>,
+    is_visible: bool,
+    source_color: gpui::Hsla,
+    _subscription: gpui::Subscription,
+}
+
+impl ReviewDiffEntry {
+    fn snapshot(&self, cx: &App) -> ReviewDiffEntrySnapshot {
+        ReviewDiffEntrySnapshot {
+            source_id: self.source_id.clone(),
+            diff: self.diff.read(cx).snapshot(cx),
+            is_visible: self.is_visible,
+            source_color: self.source_color,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReviewDiffEntrySnapshot {
+    source_id: ReviewSourceId,
+    diff: BufferDiffSnapshot,
+    is_visible: bool,
+    source_color: gpui::Hsla,
+}
+
 impl DiffState {
     fn new(diff: Entity<BufferDiff>, cx: &mut Context<MultiBuffer>) -> Self {
         DiffState {
@@ -625,6 +776,8 @@ pub struct MultiBufferSnapshot {
     excerpts: SumTree<Excerpt>,
     buffer_locators: TreeMap<BufferId, Arc<[Locator]>>,
     diffs: TreeMap<BufferId, DiffStateSnapshot>,
+    review_diffs: HashMap<BufferId, Vec<ReviewDiffEntrySnapshot>>,
+    unified_review_projections: HashMap<BufferId, UnifiedReviewProjection>,
     diff_transforms: SumTree<DiffTransform>,
     excerpt_ids: SumTree<ExcerptIdMapping>,
     replaced_excerpts: Arc<HashMap<ExcerptId, ExcerptId>>,
@@ -651,7 +804,7 @@ pub struct MultiBufferSnapshot {
 // - BufferContent(Some)
 // - BufferContent(None)
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 enum DiffTransform {
     // RealText
     BufferContent {
@@ -662,11 +815,39 @@ enum DiffTransform {
     // ExpandedHunkText
     DeletedHunk {
         summary: TextSummary,
-        buffer_id: BufferId,
+        base_text: language::BufferSnapshot,
         hunk_info: DiffTransformHunkInfo,
         base_text_byte_range: Range<usize>,
         has_trailing_newline: bool,
     },
+}
+
+impl fmt::Debug for DiffTransform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BufferContent {
+                summary,
+                inserted_hunk_info,
+            } => f
+                .debug_struct("BufferContent")
+                .field("summary", summary)
+                .field("inserted_hunk_info", inserted_hunk_info)
+                .finish(),
+            Self::DeletedHunk {
+                summary,
+                hunk_info,
+                base_text_byte_range,
+                has_trailing_newline,
+                ..
+            } => f
+                .debug_struct("DeletedHunk")
+                .field("summary", summary)
+                .field("hunk_info", hunk_info)
+                .field("base_text_byte_range", base_text_byte_range)
+                .field("has_trailing_newline", has_trailing_newline)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -675,13 +856,16 @@ struct DiffTransformHunkInfo {
     hunk_start_anchor: text::Anchor,
     hunk_secondary_status: DiffHunkSecondaryStatus,
     is_logically_deleted: bool,
+    unified_chunk_id: Option<UnifiedReviewChunkId>,
 }
 
 impl Eq for DiffTransformHunkInfo {}
 
 impl PartialEq for DiffTransformHunkInfo {
     fn eq(&self, other: &DiffTransformHunkInfo) -> bool {
-        self.excerpt_id == other.excerpt_id && self.hunk_start_anchor == other.hunk_start_anchor
+        self.excerpt_id == other.excerpt_id
+            && self.hunk_start_anchor == other.hunk_start_anchor
+            && self.unified_chunk_id == other.unified_chunk_id
     }
 }
 
@@ -689,6 +873,7 @@ impl std::hash::Hash for DiffTransformHunkInfo {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.excerpt_id.hash(state);
         self.hunk_start_anchor.hash(state);
+        self.unified_chunk_id.hash(state);
     }
 }
 
@@ -986,6 +1171,7 @@ pub struct MultiBufferRows<'a> {
     point: Point,
     is_empty: bool,
     is_singleton: bool,
+    review_diffs: &'a HashMap<BufferId, Vec<ReviewDiffEntrySnapshot>>,
     cursor: MultiBufferCursor<'a, Point, Point>,
 }
 
@@ -993,7 +1179,6 @@ pub struct MultiBufferChunks<'a> {
     excerpts: Cursor<'a, 'static, Excerpt, ExcerptOffset>,
     diff_transforms:
         Cursor<'a, 'static, DiffTransform, Dimensions<MultiBufferOffset, ExcerptOffset>>,
-    diffs: &'a TreeMap<BufferId, DiffStateSnapshot>,
     diff_base_chunks: Option<(BufferId, BufferChunks<'a>)>,
     buffer_chunk: Option<Chunk<'a>>,
     range: Range<MultiBufferOffset>,
@@ -1053,7 +1238,6 @@ impl<'a, MBD: MultiBufferDimension> Dimension<'a, DiffTransformSummary> for Diff
 struct MultiBufferCursor<'a, MBD, BD> {
     excerpts: Cursor<'a, 'static, Excerpt, ExcerptDimension<MBD>>,
     diff_transforms: Cursor<'a, 'static, DiffTransform, DiffTransforms<MBD>>,
-    diffs: &'a TreeMap<BufferId, DiffStateSnapshot>,
     cached_region: OnceCell<Option<MultiBufferRegion<'a, MBD, BD>>>,
 }
 
@@ -1179,6 +1363,7 @@ impl MultiBuffer {
             snapshot: RefCell::new(snapshot),
             buffers: Default::default(),
             diffs: HashMap::default(),
+            review_diffs: HashMap::default(),
             subscriptions: Topic::default(),
             singleton: false,
             capability,
@@ -1223,6 +1408,7 @@ impl MultiBuffer {
             excerpts_by_path: Default::default(),
             paths_by_excerpt: Default::default(),
             diffs: diff_bases,
+            review_diffs: HashMap::default(),
             subscriptions: Default::default(),
             singleton: self.singleton,
             capability: self.capability,
@@ -1927,12 +2113,14 @@ impl MultiBuffer {
         self.sync_mut(cx);
         let ids = self.excerpt_ids();
         let removed_buffer_ids = std::mem::take(&mut self.buffers).into_keys().collect();
+        self.review_diffs.clear();
         self.excerpts_by_path.clear();
         self.paths_by_excerpt.clear();
         let MultiBufferSnapshot {
             excerpts,
             buffer_locators,
             diffs: _,
+            review_diffs,
             diff_transforms: _,
             non_text_state_update_count: _,
             edit_count: _,
@@ -1948,11 +2136,14 @@ impl MultiBuffer {
             show_deleted_hunks: _,
             use_extended_diff_range: _,
             show_headers: _,
+            unified_review_projections,
         } = self.snapshot.get_mut();
         buffer_locators.clear();
         let start = ExcerptDimension(MultiBufferOffset::ZERO);
         let prev_len = ExcerptDimension(excerpts.summary().text.len);
         *excerpts = Default::default();
+        review_diffs.clear();
+        unified_review_projections.clear();
         *trailing_excerpt_update_count += 1;
         *is_dirty = false;
         *has_deleted_file = false;
@@ -2313,6 +2504,8 @@ impl MultiBuffer {
         for buffer_id in &removed_buffer_ids {
             self.diffs.remove(buffer_id);
             snapshot.diffs.remove(buffer_id);
+            self.review_diffs.remove(buffer_id);
+            snapshot.review_diffs.remove(buffer_id);
         }
 
         // Recalculate has_inverted_diff after removing diffs
@@ -2734,6 +2927,139 @@ impl MultiBuffer {
         self.diffs.get(&buffer_id).map(|state| state.diff.clone())
     }
 
+    /// Remove the diff for a buffer, dropping its subscription.
+    /// Used when transitioning to unified review mode where review_diffs take over.
+    pub fn remove_diff(&mut self, buffer_id: BufferId) {
+        self.diffs.remove(&buffer_id);
+        self.snapshot.get_mut().diffs.remove(&buffer_id);
+    }
+
+    /// Set all review sources for a buffer in unified inline review mode.
+    /// Each source is identified by a `ReviewSourceId` and has its own `BufferDiff`.
+    pub fn set_review_sources_for_buffer(
+        &mut self,
+        buffer_id: BufferId,
+        sources: Vec<(ReviewSourceId, Entity<BufferDiff>, bool, gpui::Hsla)>,
+        cx: &mut Context<Self>,
+    ) {
+        // Ensure excerpt buffer snapshots are up-to-date before building
+        // projections that resolve diff anchors against them.
+        self.sync_mut(cx);
+
+        let entries: Vec<ReviewDiffEntry> = sources
+            .into_iter()
+            .map(|(source_id, diff, is_visible, source_color)| {
+                let subscription = cx.subscribe(&diff, |this, diff, event, cx| match event {
+                    BufferDiffEvent::DiffChanged(_) => {
+                        this.update_review_diff_snapshots(diff.read(cx).buffer_id, cx);
+                        this.refresh_review_diff_transforms(diff.read(cx).buffer_id, cx);
+                        cx.emit(Event::BufferDiffChanged);
+                    }
+                    _ => {}
+                });
+                ReviewDiffEntry {
+                    source_id,
+                    diff,
+                    is_visible,
+                    source_color,
+                    _subscription: subscription,
+                }
+            })
+            .collect();
+
+        self.snapshot
+            .get_mut()
+            .review_diffs
+            .insert(buffer_id, entries.iter().map(|e| e.snapshot(cx)).collect());
+        self.snapshot.get_mut().rebuild_unified_review_projections();
+        self.review_diffs.insert(buffer_id, entries);
+        self.refresh_review_diff_transforms(buffer_id, cx);
+        cx.notify();
+    }
+
+    /// Clear all review sources for a buffer, exiting unified inline review.
+    pub fn clear_review_sources_for_buffer(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+        self.review_diffs.remove(&buffer_id);
+        self.snapshot.get_mut().review_diffs.remove(&buffer_id);
+        self.snapshot.get_mut().rebuild_unified_review_projections();
+        self.refresh_review_diff_transforms(buffer_id, cx);
+        cx.notify();
+    }
+
+    /// Update visibility for a single review source.
+    pub fn set_review_source_visibility(
+        &mut self,
+        buffer_id: BufferId,
+        source_id: &ReviewSourceId,
+        visible: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entries) = self.review_diffs.get_mut(&buffer_id) {
+            for entry in entries.iter_mut() {
+                if &entry.source_id == source_id {
+                    entry.is_visible = visible;
+                }
+            }
+        }
+        if let Some(snapshots) = self.snapshot.get_mut().review_diffs.get_mut(&buffer_id) {
+            for snapshot in snapshots.iter_mut() {
+                if &snapshot.source_id == source_id {
+                    snapshot.is_visible = visible;
+                }
+            }
+        }
+        self.snapshot.get_mut().rebuild_unified_review_projections();
+        self.refresh_review_diff_transforms(buffer_id, cx);
+        cx.notify();
+    }
+
+    /// Returns true if this buffer has review sources in unified inline review mode.
+    pub fn has_review_sources(&self, buffer_id: BufferId) -> bool {
+        self.review_diffs
+            .get(&buffer_id)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
+    fn update_review_diff_snapshots(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+        if let Some(entries) = self.review_diffs.get(&buffer_id) {
+            let snapshots: Vec<ReviewDiffEntrySnapshot> =
+                entries.iter().map(|e| e.snapshot(cx)).collect();
+            self.snapshot
+                .get_mut()
+                .review_diffs
+                .insert(buffer_id, snapshots);
+            self.snapshot.get_mut().rebuild_unified_review_projections();
+        }
+    }
+
+    fn refresh_review_diff_transforms(&mut self, buffer_id: BufferId, cx: &mut Context<Self>) {
+        self.sync_mut(cx);
+
+        let Some(buffer_state) = self.buffers.get(&buffer_id) else {
+            return;
+        };
+        let buffer = buffer_state.buffer.read(cx);
+        let excerpt_edits = self
+            .snapshot
+            .borrow()
+            .excerpt_edits_for_diff_change(buffer_state, 0..buffer.len());
+
+        let edits = Self::sync_diff_transforms(
+            &mut self.snapshot.get_mut(),
+            excerpt_edits,
+            DiffChangeKind::DiffUpdated {
+                base_changed: false,
+            },
+        );
+        if !edits.is_empty() {
+            self.subscriptions.publish(edits);
+        }
+        cx.emit(Event::Edited {
+            edited_buffer: None,
+            is_local: true,
+        });
+    }
+
     pub fn expand_diff_hunks(&mut self, ranges: Vec<Range<Anchor>>, cx: &mut Context<Self>) {
         self.expand_or_collapse_diff_hunks(ranges, true, cx);
     }
@@ -3085,6 +3411,7 @@ impl MultiBuffer {
             &mut self.snapshot.borrow_mut(),
             &self.buffers,
             &self.diffs,
+            &self.review_diffs,
             cx,
         );
         if !edits.is_empty() {
@@ -3097,8 +3424,13 @@ impl MultiBuffer {
         if !changed {
             return;
         }
-        let edits =
-            Self::sync_from_buffer_changes(self.snapshot.get_mut(), &self.buffers, &self.diffs, cx);
+        let edits = Self::sync_from_buffer_changes(
+            self.snapshot.get_mut(),
+            &self.buffers,
+            &self.diffs,
+            &self.review_diffs,
+            cx,
+        );
 
         if !edits.is_empty() {
             self.subscriptions.publish(edits);
@@ -3109,12 +3441,14 @@ impl MultiBuffer {
         snapshot: &mut MultiBufferSnapshot,
         buffers: &BTreeMap<BufferId, BufferState>,
         diffs: &HashMap<BufferId, DiffState>,
+        review_diffs: &HashMap<BufferId, Vec<ReviewDiffEntry>>,
         cx: &App,
     ) -> Vec<Edit<MultiBufferOffset>> {
         let MultiBufferSnapshot {
             excerpts,
             buffer_locators: _,
             diffs: buffer_diff,
+            review_diffs: _,
             diff_transforms: _,
             non_text_state_update_count,
             edit_count,
@@ -3130,6 +3464,7 @@ impl MultiBuffer {
             show_deleted_hunks: _,
             use_extended_diff_range: _,
             show_headers: _,
+            unified_review_projections: _,
         } = snapshot;
         *is_dirty = false;
         *has_deleted_file = false;
@@ -3257,6 +3592,18 @@ impl MultiBuffer {
         drop(cursor);
         *excerpts = new_excerpts;
 
+        // Refresh review_diffs snapshots before rebuilding transforms so that
+        // the unified review path operates on up-to-date diff snapshots that
+        // are consistent with the just-updated excerpts.
+        if !review_diffs.is_empty() {
+            for (buffer_id, entries) in review_diffs {
+                let snapshots: Vec<ReviewDiffEntrySnapshot> =
+                    entries.iter().map(|e| e.snapshot(cx)).collect();
+                snapshot.review_diffs.insert(*buffer_id, snapshots);
+            }
+            snapshot.rebuild_unified_review_projections();
+        }
+
         Self::sync_diff_transforms(snapshot, edits, DiffChangeKind::BufferEdited)
     }
 
@@ -3266,8 +3613,17 @@ impl MultiBuffer {
         change_kind: DiffChangeKind,
     ) -> Vec<Edit<MultiBufferOffset>> {
         if excerpt_edits.is_empty() {
+            if !snapshot.has_review_sources() {
+                snapshot.unified_review_projections.clear();
+            }
             return vec![];
         }
+
+        if snapshot.has_review_sources() {
+            return Self::rebuild_unified_review_diff_transforms(snapshot);
+        }
+
+        snapshot.unified_review_projections.clear();
 
         let mut excerpts = snapshot.excerpts.cursor::<ExcerptOffset>(());
         let mut old_diff_transforms = snapshot
@@ -3398,6 +3754,139 @@ impl MultiBuffer {
         output_edits
     }
 
+    fn rebuild_unified_review_diff_transforms(
+        snapshot: &mut MultiBufferSnapshot,
+    ) -> Vec<Edit<MultiBufferOffset>> {
+        let old_len = snapshot.len();
+        let mut new_diff_transforms = SumTree::default();
+        let mut hunks_by_excerpt = HashMap::<ExcerptId, Vec<UnifiedReviewHunk>>::default();
+
+        snapshot.rebuild_unified_review_projections();
+
+        let review_buffer_ids = snapshot.review_diffs.keys().copied().collect::<Vec<_>>();
+        for buffer_id in review_buffer_ids {
+            let Some(projection) = snapshot.unified_review_projection_for_buffer(buffer_id) else {
+                continue;
+            };
+
+            for (excerpt_id, indexes) in &projection.hunks_by_excerpt {
+                let excerpt_hunks = hunks_by_excerpt.entry(*excerpt_id).or_default();
+                excerpt_hunks.extend(indexes.iter().map(|index| projection.hunks[*index].clone()));
+            }
+        }
+
+        let mut excerpts = snapshot.excerpts.cursor::<ExcerptOffset>(());
+        excerpts.next();
+        while let Some(excerpt) = excerpts.item() {
+            let excerpt_start = *excerpts.start();
+            let excerpt_end = excerpts.end();
+            let excerpt_buffer_start = excerpt.range.context.start.to_offset(&excerpt.buffer);
+
+            if let Some(hunks) = hunks_by_excerpt.get_mut(&excerpt.id) {
+                hunks.sort_by(|left, right| {
+                    left.buffer_range
+                        .start
+                        .cmp(&right.buffer_range.start, &excerpt.buffer)
+                        .then_with(|| {
+                            left.diff_base_byte_range
+                                .start
+                                .cmp(&right.diff_base_byte_range.start)
+                        })
+                        .then_with(|| left.source_id.0.cmp(&right.source_id.0))
+                });
+
+                for hunk in hunks {
+                    let hunk_buffer_start = hunk.buffer_range.start.to_offset(&excerpt.buffer);
+                    let hunk_excerpt_start =
+                        excerpt_start + hunk_buffer_start.saturating_sub(excerpt_buffer_start);
+                    Self::push_buffer_content_transform(
+                        snapshot,
+                        &mut new_diff_transforms,
+                        hunk_excerpt_start.min(excerpt_end),
+                        None,
+                    );
+
+                    if !snapshot.show_deleted_hunks || hunk.diff_base_byte_range.is_empty() {
+                        continue;
+                    }
+
+                    let Some(entry) =
+                        snapshot
+                            .review_diffs
+                            .get(&excerpt.buffer_id)
+                            .and_then(|entries| {
+                                entries
+                                    .iter()
+                                    .find(|entry| entry.source_id == hunk.source_id)
+                            })
+                    else {
+                        continue;
+                    };
+
+                    let base_text = entry.diff.base_text();
+                    let mut text_cursor = base_text
+                        .as_rope()
+                        .cursor(hunk.diff_base_byte_range.start.0);
+                    let mut base_text_summary =
+                        text_cursor.summary::<TextSummary>(hunk.diff_base_byte_range.end.0);
+
+                    let mut has_trailing_newline = false;
+                    if base_text_summary.last_line_chars > 0 {
+                        base_text_summary += TextSummary::newline();
+                        has_trailing_newline = true;
+                    }
+
+                    new_diff_transforms.push(
+                        DiffTransform::DeletedHunk {
+                            summary: base_text_summary,
+                            base_text: base_text.clone(),
+                            hunk_info: DiffTransformHunkInfo {
+                                excerpt_id: excerpt.id,
+                                hunk_start_anchor: hunk.buffer_range.start,
+                                hunk_secondary_status: hunk.status.secondary,
+                                is_logically_deleted: true,
+                                unified_chunk_id: Some(hunk.chunk_id),
+                            },
+                            base_text_byte_range: hunk.diff_base_byte_range.start.0
+                                ..hunk.diff_base_byte_range.end.0,
+                            has_trailing_newline,
+                        },
+                        (),
+                    );
+                }
+            }
+
+            Self::push_buffer_content_transform(
+                snapshot,
+                &mut new_diff_transforms,
+                excerpt_end,
+                None,
+            );
+            excerpts.next();
+        }
+
+        if new_diff_transforms.is_empty() {
+            new_diff_transforms.push(
+                DiffTransform::BufferContent {
+                    summary: Default::default(),
+                    inserted_hunk_info: None,
+                },
+                (),
+            );
+        }
+
+        snapshot.diff_transforms = new_diff_transforms;
+        snapshot.edit_count += 1;
+
+        #[cfg(any(test, feature = "test-support"))]
+        snapshot.check_invariants();
+
+        vec![Edit {
+            old: MultiBufferOffset::ZERO..old_len,
+            new: MultiBufferOffset::ZERO..snapshot.len(),
+        }]
+    }
+
     fn recompute_diff_transforms_for_edit(
         edit: &Edit<ExcerptOffset>,
         excerpts: &mut Cursor<Excerpt, ExcerptOffset>,
@@ -3488,6 +3977,7 @@ impl MultiBuffer {
                                 hunk_start_anchor: hunk.buffer_range.start,
                                 hunk_secondary_status: hunk.secondary_status,
                                 is_logically_deleted: true,
+                                unified_chunk_id: None,
                             };
                             *end_of_current_insert =
                                 Some((hunk_excerpt_end.min(excerpt_end), hunk_info));
@@ -3512,6 +4002,7 @@ impl MultiBuffer {
                             hunk_start_anchor: hunk.buffer_range.start,
                             hunk_secondary_status: hunk.secondary_status,
                             is_logically_deleted: false,
+                            unified_chunk_id: None,
                         };
 
                         let hunk_excerpt_start = excerpt_start
@@ -3575,7 +4066,7 @@ impl MultiBuffer {
                                     DiffTransform::DeletedHunk {
                                         base_text_byte_range: hunk.diff_base_byte_range.clone(),
                                         summary: base_text_summary,
-                                        buffer_id: excerpt.buffer_id,
+                                        base_text: base_text.clone(),
                                         hunk_info,
                                         has_trailing_newline,
                                     },
@@ -4027,104 +4518,557 @@ impl MultiBufferSnapshot {
         range: Range<T>,
     ) -> impl Iterator<Item = MultiBufferDiffHunk> + '_ {
         let query_range = range.start.to_point(self)..range.end.to_point(self);
-        self.lift_buffer_metadata(query_range.clone(), move |buffer, buffer_range| {
-            let diff = self.diffs.get(&buffer.remote_id())?;
-            let iter = if let Some(main_buffer) = &diff.main_buffer {
-                let buffer_start = buffer.point_to_offset(buffer_range.start);
-                let buffer_end = buffer.point_to_offset(buffer_range.end);
-                itertools::Either::Left(
-                    diff.hunks_intersecting_base_text_range(buffer_start..buffer_end, main_buffer)
+        if self.has_review_sources() {
+            return itertools::Either::Left(
+                self.unified_review_hunks_in_range(query_range.clone())
+                    .into_iter()
+                    .map(|hunk| MultiBufferDiffHunk {
+                        row_range: hunk.row_range,
+                        buffer_id: hunk.buffer_id,
+                        excerpt_id: hunk.excerpt_id,
+                        buffer_range: hunk.buffer_range,
+                        word_diffs: hunk.word_diffs,
+                        diff_base_byte_range: hunk.diff_base_byte_range,
+                        status: hunk.status,
+                        unified_review: Some(UnifiedReviewMetadata {
+                            source_id: hunk.source_id,
+                            source_color: hunk.source_color,
+                            has_conflict: hunk.has_conflict,
+                            conflicts_with: hunk.conflicts_with,
+                            chunk_id: hunk.chunk_id,
+                            control_row: hunk.control_row,
+                        }),
+                    }),
+            );
+        }
+
+        itertools::Either::Right(
+            self.lift_buffer_metadata(query_range.clone(), move |buffer, buffer_range| {
+                let diff = self.diffs.get(&buffer.remote_id())?;
+                let iter = if let Some(main_buffer) = &diff.main_buffer {
+                    let buffer_start = buffer.point_to_offset(buffer_range.start);
+                    let buffer_end = buffer.point_to_offset(buffer_range.end);
+                    itertools::Either::Left(
+                        diff.hunks_intersecting_base_text_range(
+                            buffer_start..buffer_end,
+                            main_buffer,
+                        )
                         .map(move |hunk| (hunk, buffer, true)),
-                )
-            } else {
-                let buffer_start = buffer.anchor_before(buffer_range.start);
-                let buffer_end = buffer.anchor_after(buffer_range.end);
-                itertools::Either::Right(
-                    diff.hunks_intersecting_range(buffer_start..buffer_end, buffer)
-                        .map(move |hunk| (hunk, buffer, false)),
-                )
-            };
-            Some(iter.filter_map(|(hunk, buffer, is_inverted)| {
-                if hunk.is_created_file() && !self.all_diff_hunks_expanded {
+                    )
+                } else {
+                    let buffer_start = buffer.anchor_before(buffer_range.start);
+                    let buffer_end = buffer.anchor_after(buffer_range.end);
+                    itertools::Either::Right(
+                        diff.hunks_intersecting_range(buffer_start..buffer_end, buffer)
+                            .map(move |hunk| (hunk, buffer, false)),
+                    )
+                };
+                Some(iter.filter_map(|(hunk, buffer, is_inverted)| {
+                    if hunk.is_created_file() && !self.all_diff_hunks_expanded {
+                        return None;
+                    }
+                    let range = if is_inverted {
+                        hunk.diff_base_byte_range.to_point(&buffer)
+                    } else {
+                        hunk.range.clone()
+                    };
+                    Some((range, (hunk, is_inverted)))
+                }))
+            })
+            .filter_map(move |(range, (hunk, is_inverted), excerpt)| {
+                if range.start != range.end
+                    && range.end == query_range.start
+                    && !hunk.range.is_empty()
+                {
                     return None;
                 }
-                let range = if is_inverted {
-                    hunk.diff_base_byte_range.to_point(&buffer)
+                let end_row = if range.end.column == 0 {
+                    range.end.row
                 } else {
-                    hunk.range.clone()
+                    range.end.row + 1
                 };
-                Some((range, (hunk, is_inverted)))
-            }))
-        })
-        .filter_map(move |(range, (hunk, is_inverted), excerpt)| {
-            if range.start != range.end && range.end == query_range.start && !hunk.range.is_empty()
-            {
-                return None;
+
+                let word_diffs = (!hunk.base_word_diffs.is_empty()
+                    || !hunk.buffer_word_diffs.is_empty())
+                .then(|| {
+                    let mut word_diffs = Vec::new();
+
+                    if self.show_deleted_hunks || is_inverted {
+                        let hunk_start_offset = if is_inverted {
+                            Anchor::in_buffer(
+                                excerpt.id,
+                                excerpt.buffer.anchor_after(hunk.diff_base_byte_range.start),
+                            )
+                            .to_offset(self)
+                        } else {
+                            Anchor::in_buffer(excerpt.id, hunk.buffer_range.start).to_offset(self)
+                        };
+
+                        word_diffs.extend(hunk.base_word_diffs.iter().map(|diff| {
+                            hunk_start_offset + diff.start..hunk_start_offset + diff.end
+                        }));
+                    }
+
+                    if !is_inverted {
+                        word_diffs.extend(
+                            hunk.buffer_word_diffs.into_iter().map(|diff| {
+                                Anchor::range_in_buffer(excerpt.id, diff).to_offset(self)
+                            }),
+                        );
+                    }
+                    word_diffs
+                })
+                .unwrap_or_default();
+
+                let buffer_range = if is_inverted {
+                    excerpt.buffer.anchor_after(hunk.diff_base_byte_range.start)
+                        ..excerpt.buffer.anchor_before(hunk.diff_base_byte_range.end)
+                } else {
+                    hunk.buffer_range.clone()
+                };
+                let status_kind = if hunk.buffer_range.start == hunk.buffer_range.end {
+                    DiffHunkStatusKind::Deleted
+                } else if hunk.diff_base_byte_range.is_empty() {
+                    DiffHunkStatusKind::Added
+                } else {
+                    DiffHunkStatusKind::Modified
+                };
+                Some(MultiBufferDiffHunk {
+                    row_range: MultiBufferRow(range.start.row)..MultiBufferRow(end_row),
+                    buffer_id: excerpt.buffer_id,
+                    excerpt_id: excerpt.id,
+                    buffer_range,
+                    word_diffs,
+                    diff_base_byte_range: BufferOffset(hunk.diff_base_byte_range.start)
+                        ..BufferOffset(hunk.diff_base_byte_range.end),
+                    status: DiffHunkStatus {
+                        kind: status_kind,
+                        secondary: hunk.secondary_status,
+                    },
+                    unified_review: None,
+                })
+            }),
+        )
+    }
+
+    /// Returns true if any buffer in this snapshot has review sources for unified inline review.
+    pub fn has_review_sources(&self) -> bool {
+        !self.review_diffs.is_empty()
+    }
+
+    /// Returns true if a specific buffer has review sources.
+    pub fn has_review_sources_for_buffer(&self, buffer_id: BufferId) -> bool {
+        self.review_diffs
+            .get(&buffer_id)
+            .is_some_and(|entries| !entries.is_empty())
+    }
+
+    pub fn unified_review_chunks_in_range<T: ToPoint>(
+        &self,
+        range: Range<T>,
+    ) -> Vec<UnifiedReviewChunk> {
+        let query_rows = self.unified_review_query_rows(range);
+        let mut chunks = self
+            .unified_review_projections
+            .values()
+            .flat_map(|projection| projection.filter_chunks(query_rows.clone()))
+            .collect::<Vec<_>>();
+        chunks.sort_by(|left, right| {
+            left.control_row
+                .cmp(&right.control_row)
+                .then_with(|| left.row_range.start.cmp(&right.row_range.start))
+                .then_with(|| left.chunk_id.0.cmp(&right.chunk_id.0))
+        });
+        chunks
+    }
+
+    /// Returns unified review hunks for a range, merging hunks from all visible
+    /// review sources and annotating them with conflict metadata.
+    pub fn unified_review_hunks_in_range<T: ToPoint>(
+        &self,
+        range: Range<T>,
+    ) -> Vec<UnifiedReviewHunk> {
+        let query_rows = self.unified_review_query_rows(range);
+        let mut hunks = self
+            .unified_review_projections
+            .values()
+            .flat_map(|projection| projection.filter_hunks(query_rows.clone()))
+            .collect::<Vec<_>>();
+        hunks.sort_by(|left, right| {
+            left.row_range
+                .start
+                .cmp(&right.row_range.start)
+                .then_with(|| left.row_range.end.cmp(&right.row_range.end))
+                .then_with(|| left.excerpt_id.0.cmp(&right.excerpt_id.0))
+                .then_with(|| left.source_id.0.cmp(&right.source_id.0))
+                .then_with(|| {
+                    left.diff_base_byte_range
+                        .start
+                        .cmp(&right.diff_base_byte_range.start)
+                })
+        });
+        hunks
+    }
+
+    pub fn unified_review_chunk_by_id(
+        &self,
+        chunk_id: UnifiedReviewChunkId,
+    ) -> Option<&UnifiedReviewChunk> {
+        self.unified_review_projections
+            .values()
+            .find_map(|projection| projection.chunk(chunk_id))
+    }
+
+    fn unified_review_projection_for_buffer(
+        &self,
+        buffer_id: BufferId,
+    ) -> Option<&UnifiedReviewProjection> {
+        self.unified_review_projections.get(&buffer_id)
+    }
+
+    fn unified_review_query_rows<T: ToPoint>(&self, range: Range<T>) -> Range<MultiBufferRow> {
+        let query_range = range.start.to_point(self)..range.end.to_point(self);
+        MultiBufferRow(query_range.start.row)..MultiBufferRow(query_range.end.row)
+    }
+
+    fn rebuild_unified_review_projections(&mut self) {
+        self.unified_review_projections = self
+            .review_diffs
+            .iter()
+            .filter_map(|(buffer_id, entries)| {
+                let projection =
+                    self.build_unified_review_projection_for_buffer(*buffer_id, entries);
+                (!projection.hunks.is_empty()).then_some((*buffer_id, projection))
+            })
+            .collect();
+    }
+
+    fn build_unified_review_projection_for_buffer(
+        &self,
+        buffer_id: BufferId,
+        entries: &[ReviewDiffEntrySnapshot],
+    ) -> UnifiedReviewProjection {
+        let query_range = Point::zero()..Point::MAX;
+        let mut all_hunks: Vec<UnifiedReviewHunk> = Vec::new();
+
+        for entry in entries {
+            if !entry.is_visible {
+                continue;
             }
-            let end_row = if range.end.column == 0 {
-                range.end.row
-            } else {
-                range.end.row + 1
-            };
 
-            let word_diffs =
-                (!hunk.base_word_diffs.is_empty() || !hunk.buffer_word_diffs.is_empty())
-                    .then(|| {
+            let source_id = entry.source_id.clone();
+            let source_color = entry.source_color;
+            let target_buffer_id = buffer_id;
+            let hunks_iter = self.lift_buffer_metadata(query_range.clone(), |buffer, buffer_range| {
+                if buffer.remote_id() != target_buffer_id {
+                    return None;
+                }
+                let buffer_start = buffer.anchor_before(buffer_range.start);
+                let buffer_end = buffer.anchor_after(buffer_range.end);
+                Some(
+                    entry
+                        .diff
+                        .hunks_intersecting_range(buffer_start..buffer_end, buffer)
+                        .filter_map(move |hunk| {
+                            if hunk.is_created_file() {
+                                return None;
+                            }
+                            Some((hunk.range.clone(), hunk))
+                        }),
+                )
+            });
+
+            for (range, hunk, excerpt) in hunks_iter {
+                let end_row = if range.end.column == 0 {
+                    range.end.row
+                } else {
+                    range.end.row + 1
+                };
+
+                let word_diffs =
+                    if !hunk.base_word_diffs.is_empty() || !hunk.buffer_word_diffs.is_empty() {
                         let mut word_diffs = Vec::new();
-
-                        if self.show_deleted_hunks || is_inverted {
-                            let hunk_start_offset = if is_inverted {
-                                Anchor::in_buffer(
-                                    excerpt.id,
-                                    excerpt.buffer.anchor_after(hunk.diff_base_byte_range.start),
-                                )
-                                .to_offset(self)
-                            } else {
+                        if self.show_deleted_hunks {
+                            let hunk_start_offset =
                                 Anchor::in_buffer(excerpt.id, hunk.buffer_range.start)
-                                    .to_offset(self)
-                            };
-
+                                    .to_offset(self);
                             word_diffs.extend(hunk.base_word_diffs.iter().map(|diff| {
                                 hunk_start_offset + diff.start..hunk_start_offset + diff.end
                             }));
                         }
-
-                        if !is_inverted {
-                            word_diffs.extend(hunk.buffer_word_diffs.into_iter().map(|diff| {
-                                Anchor::range_in_buffer(excerpt.id, diff).to_offset(self)
-                            }));
-                        }
+                        word_diffs.extend(hunk.buffer_word_diffs.into_iter().map(|diff| {
+                            Anchor::range_in_buffer(excerpt.id, diff).to_offset(self)
+                        }));
                         word_diffs
-                    })
-                    .unwrap_or_default();
+                    } else {
+                        Vec::new()
+                    };
 
-            let buffer_range = if is_inverted {
-                excerpt.buffer.anchor_after(hunk.diff_base_byte_range.start)
-                    ..excerpt.buffer.anchor_before(hunk.diff_base_byte_range.end)
-            } else {
-                hunk.buffer_range.clone()
-            };
-            let status_kind = if hunk.buffer_range.start == hunk.buffer_range.end {
-                DiffHunkStatusKind::Deleted
-            } else if hunk.diff_base_byte_range.is_empty() {
-                DiffHunkStatusKind::Added
-            } else {
-                DiffHunkStatusKind::Modified
-            };
-            Some(MultiBufferDiffHunk {
-                row_range: MultiBufferRow(range.start.row)..MultiBufferRow(end_row),
-                buffer_id: excerpt.buffer_id,
-                excerpt_id: excerpt.id,
-                buffer_range,
-                word_diffs,
-                diff_base_byte_range: BufferOffset(hunk.diff_base_byte_range.start)
-                    ..BufferOffset(hunk.diff_base_byte_range.end),
-                status: DiffHunkStatus {
-                    kind: status_kind,
-                    secondary: hunk.secondary_status,
-                },
-            })
-        })
+                let status_kind = if hunk.buffer_range.start == hunk.buffer_range.end {
+                    DiffHunkStatusKind::Deleted
+                } else if hunk.diff_base_byte_range.is_empty() {
+                    DiffHunkStatusKind::Added
+                } else {
+                    DiffHunkStatusKind::Modified
+                };
+
+                all_hunks.push(UnifiedReviewHunk {
+                    source_id: source_id.clone(),
+                    source_color,
+                    row_range: MultiBufferRow(range.start.row)..MultiBufferRow(end_row),
+                    control_row: MultiBufferRow(range.start.row),
+                    buffer_id: excerpt.buffer_id,
+                    buffer_range: hunk.buffer_range.clone(),
+                    excerpt_id: excerpt.id,
+                    diff_base_byte_range: BufferOffset(hunk.diff_base_byte_range.start)
+                        ..BufferOffset(hunk.diff_base_byte_range.end),
+                    status: DiffHunkStatus {
+                        kind: status_kind,
+                        secondary: hunk.secondary_status,
+                    },
+                    has_conflict: false,
+                    conflicts_with: Vec::new(),
+                    word_diffs,
+                    chunk_id: UnifiedReviewChunkId(0),
+                });
+            }
+        }
+
+        let len = all_hunks.len();
+        if len == 0 {
+            return UnifiedReviewProjection::default();
+        }
+
+        all_hunks.sort_by(|left, right| {
+            left.buffer_id
+                .cmp(&right.buffer_id)
+                .then_with(|| left.row_range.start.cmp(&right.row_range.start))
+                .then_with(|| left.row_range.end.cmp(&right.row_range.end))
+                .then_with(|| {
+                    left.diff_base_byte_range
+                        .start
+                        .cmp(&right.diff_base_byte_range.start)
+                })
+                .then_with(|| {
+                    left.diff_base_byte_range
+                        .end
+                        .cmp(&right.diff_base_byte_range.end)
+                })
+                .then_with(|| left.source_id.0.cmp(&right.source_id.0))
+        });
+
+        let mut chunk_roots: Vec<usize> = (0..len).collect();
+        for i in 0..len {
+            for j in (i + 1)..len {
+                if all_hunks[j].buffer_id != all_hunks[i].buffer_id {
+                    continue;
+                }
+                if !self.unified_hunks_overlap(&all_hunks[i], &all_hunks[j]) {
+                    continue;
+                }
+
+                let left_root = Self::unified_review_chunk_root(&mut chunk_roots, i);
+                let right_root = Self::unified_review_chunk_root(&mut chunk_roots, j);
+                if left_root != right_root {
+                    let shared_root = left_root.min(right_root);
+                    let stale_root = left_root.max(right_root);
+                    chunk_roots[stale_root] = shared_root;
+                }
+
+                if all_hunks[i].source_id != all_hunks[j].source_id {
+                    let source_j = all_hunks[j].source_id.clone();
+                    let source_i = all_hunks[i].source_id.clone();
+
+                    all_hunks[i].has_conflict = true;
+                    if !all_hunks[i].conflicts_with.contains(&source_j) {
+                        all_hunks[i].conflicts_with.push(source_j);
+                    }
+
+                    all_hunks[j].has_conflict = true;
+                    if !all_hunks[j].conflicts_with.contains(&source_i) {
+                        all_hunks[j].conflicts_with.push(source_i);
+                    }
+                }
+            }
+        }
+
+        let mut members_by_root = BTreeMap::<usize, Vec<usize>>::default();
+        for ix in 0..len {
+            let root = Self::unified_review_chunk_root(&mut chunk_roots, ix);
+            members_by_root.entry(root).or_default().push(ix);
+        }
+
+        let mut chunks = Vec::with_capacity(members_by_root.len());
+        for members in members_by_root.into_values() {
+            let chunk_id = self.unified_review_chunk_id(members.iter().map(|ix| &all_hunks[*ix]));
+            let control_row = members
+                .iter()
+                .map(|ix| all_hunks[*ix].control_row)
+                .min()
+                .unwrap_or(MultiBufferRow::MIN);
+            let row_start = members
+                .iter()
+                .map(|ix| all_hunks[*ix].row_range.start)
+                .min()
+                .unwrap_or(control_row);
+            let row_end = members
+                .iter()
+                .map(|ix| all_hunks[*ix].row_range.end)
+                .max()
+                .unwrap_or(control_row);
+            let has_conflict = members.iter().any(|ix| all_hunks[*ix].has_conflict);
+            let mut conflicts_with = members
+                .iter()
+                .flat_map(|ix| all_hunks[*ix].conflicts_with.iter().cloned())
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            conflicts_with.sort_by(|left, right| left.0.cmp(&right.0));
+
+            for ix in &members {
+                let hunk = &mut all_hunks[*ix];
+                hunk.chunk_id = chunk_id;
+                hunk.control_row = control_row;
+            }
+
+            let mut chunk_hunks = members
+                .iter()
+                .map(|ix| all_hunks[*ix].clone())
+                .collect::<Vec<_>>();
+            chunk_hunks.sort_by(|left, right| {
+                left.source_id
+                    .0
+                    .cmp(&right.source_id.0)
+                    .then_with(|| left.row_range.start.cmp(&right.row_range.start))
+                    .then_with(|| {
+                        left.diff_base_byte_range
+                            .start
+                            .cmp(&right.diff_base_byte_range.start)
+                    })
+            });
+
+            let first_hunk = &chunk_hunks[0];
+            chunks.push(UnifiedReviewChunk {
+                chunk_id,
+                buffer_id: first_hunk.buffer_id,
+                excerpt_id: first_hunk.excerpt_id,
+                row_range: row_start..row_end,
+                control_row,
+                has_conflict,
+                conflicts_with,
+                hunks: chunk_hunks,
+            });
+        }
+
+        chunks.sort_by(|left, right| {
+            left.control_row
+                .cmp(&right.control_row)
+                .then_with(|| left.row_range.start.cmp(&right.row_range.start))
+                .then_with(|| left.chunk_id.0.cmp(&right.chunk_id.0))
+        });
+
+        let mut hunks_by_excerpt = HashMap::<ExcerptId, Vec<usize>>::default();
+        for (index, hunk) in all_hunks.iter().enumerate() {
+            hunks_by_excerpt.entry(hunk.excerpt_id).or_default().push(index);
+        }
+        let chunk_index = chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| (chunk.chunk_id, index))
+            .collect();
+
+        UnifiedReviewProjection {
+            hunks: all_hunks,
+            chunks,
+            hunks_by_excerpt,
+            chunk_index,
+        }
+    }
+
+    fn unified_review_chunk_root(chunk_roots: &mut [usize], index: usize) -> usize {
+        let parent = chunk_roots[index];
+        if parent == index {
+            return index;
+        }
+
+        let root = Self::unified_review_chunk_root(chunk_roots, parent);
+        chunk_roots[index] = root;
+        root
+    }
+
+    fn unified_review_chunk_id<'a>(
+        &self,
+        hunks: impl IntoIterator<Item = &'a UnifiedReviewHunk>,
+    ) -> UnifiedReviewChunkId {
+        let mut hasher = DefaultHasher::new();
+        let mut hunks = hunks.into_iter().collect::<Vec<_>>();
+        hunks.sort_by(|left, right| {
+            left.buffer_id
+                .cmp(&right.buffer_id)
+                .then_with(|| left.excerpt_id.0.cmp(&right.excerpt_id.0))
+                .then_with(|| left.row_range.start.cmp(&right.row_range.start))
+                .then_with(|| left.source_id.0.cmp(&right.source_id.0))
+        });
+
+        for hunk in hunks {
+            hunk.buffer_id.hash(&mut hasher);
+            hunk.excerpt_id.hash(&mut hasher);
+            hunk.source_id.hash(&mut hasher);
+            hunk.row_range.start.hash(&mut hasher);
+            hunk.row_range.end.hash(&mut hasher);
+            hunk.diff_base_byte_range.start.0.hash(&mut hasher);
+            hunk.diff_base_byte_range.end.0.hash(&mut hasher);
+            if let Some(excerpt) = self.excerpt(hunk.excerpt_id) {
+                hunk.buffer_range
+                    .start
+                    .to_offset(&excerpt.buffer)
+                    .hash(&mut hasher);
+                hunk.buffer_range
+                    .end
+                    .to_offset(&excerpt.buffer)
+                    .hash(&mut hasher);
+            }
+        }
+
+        UnifiedReviewChunkId(hasher.finish())
+    }
+
+    fn unified_hunks_overlap(&self, left: &UnifiedReviewHunk, right: &UnifiedReviewHunk) -> bool {
+        let Some(left_excerpt) = self.excerpt(left.excerpt_id) else {
+            return false;
+        };
+        let Some(right_excerpt) = self.excerpt(right.excerpt_id) else {
+            return false;
+        };
+        let left_buffer = &left_excerpt.buffer;
+        let right_buffer = &right_excerpt.buffer;
+
+        let buffer_ranges_overlap = left
+            .buffer_range
+            .start
+            .cmp(&right.buffer_range.end, left_buffer)
+            .is_lt()
+            && right
+                .buffer_range
+                .start
+                .cmp(&left.buffer_range.end, right_buffer)
+                .is_lt();
+        // Only compare diff_base byte ranges when hunks come from the same
+        // review source. Different sources have different base texts, so their
+        // byte offsets live in incompatible coordinate spaces.
+        let base_ranges_overlap = left.source_id == right.source_id
+            && left.diff_base_byte_range.start < right.diff_base_byte_range.end
+            && right.diff_base_byte_range.start < left.diff_base_byte_range.end;
+
+        buffer_ranges_overlap
+            || base_ranges_overlap
+            || (left.buffer_range.start == left.buffer_range.end
+                && right.buffer_range.start == right.buffer_range.end
+                && left
+                    .buffer_range
+                    .start
+                    .cmp(&right.buffer_range.start, left_buffer)
+                    .is_eq())
     }
 
     fn excerpts_for_range<T: ToOffset>(
@@ -4833,6 +5777,7 @@ impl MultiBufferSnapshot {
             point: Point::new(0, 0),
             is_empty: self.excerpts.is_empty(),
             is_singleton: self.is_singleton(),
+            review_diffs: &self.review_diffs,
             cursor,
         };
         result.seek(start_row);
@@ -4850,7 +5795,6 @@ impl MultiBufferSnapshot {
             range: MultiBufferOffset::ZERO..MultiBufferOffset::ZERO,
             excerpts: self.excerpts.cursor(()),
             diff_transforms: self.diff_transforms.cursor(()),
-            diffs: &self.diffs,
             diff_base_chunks: None,
             excerpt_chunks: None,
             buffer_chunk: None,
@@ -5247,16 +6191,13 @@ impl MultiBufferSnapshot {
                 self.text_summary_for_excerpt_offset_range(excerpt_start..excerpt_end)
             }
             DiffTransform::DeletedHunk {
-                buffer_id,
+                base_text,
                 base_text_byte_range,
                 has_trailing_newline,
                 ..
             } => {
                 let buffer_start = base_text_byte_range.start + start_overshoot;
                 let mut buffer_end = base_text_byte_range.start + end_overshoot;
-                let Some(base_text) = self.diffs.get(buffer_id).map(|diff| diff.base_text()) else {
-                    panic!("{:?} is in non-existent deleted hunk", range.start)
-                };
 
                 let include_trailing_newline =
                     *has_trailing_newline && range.end >= diff_transform_end;
@@ -5301,14 +6242,11 @@ impl MultiBufferSnapshot {
             }
             DiffTransform::DeletedHunk {
                 base_text_byte_range,
-                buffer_id,
+                base_text,
                 has_trailing_newline,
                 ..
             } => {
                 let buffer_end = base_text_byte_range.start + overshoot;
-                let Some(base_text) = self.diffs.get(buffer_id).map(|diff| diff.base_text()) else {
-                    panic!("{:?} is in non-existent deleted hunk", range.end)
-                };
 
                 let mut suffix = base_text.text_summary_for_range::<MBD::TextDimension, _>(
                     base_text_byte_range.start..buffer_end,
@@ -5519,14 +6457,12 @@ impl MultiBufferSnapshot {
             let mut position = diff_transforms.start().1;
             match item {
                 Some(DiffTransform::DeletedHunk {
-                    buffer_id,
+                    base_text,
                     base_text_byte_range,
                     hunk_info,
                     ..
                 }) => {
                     if let Some(diff_base_anchor) = &anchor.diff_base_anchor
-                        && let Some(base_text) =
-                            self.diffs.get(buffer_id).map(|diff| diff.base_text())
                         && diff_base_anchor.is_valid(&base_text)
                     {
                         // The anchor carries a diff-base position — resolve it
@@ -5899,20 +6835,18 @@ impl MultiBufferSnapshot {
         let mut excerpt_offset = diff_transforms.start().1;
         let mut diff_base_anchor = None;
         if let Some(DiffTransform::DeletedHunk {
-            buffer_id,
+            base_text,
             base_text_byte_range,
             has_trailing_newline,
             ..
         }) = diff_transforms.item()
         {
-            let diff = self.diffs.get(buffer_id).expect("missing diff");
             if offset_in_transform > base_text_byte_range.len() {
                 debug_assert!(*has_trailing_newline);
                 bias = Bias::Right;
             } else {
                 diff_base_anchor = Some(
-                    diff.base_text()
-                        .anchor_at(base_text_byte_range.start + offset_in_transform, bias),
+                    base_text.anchor_at(base_text_byte_range.start + offset_in_transform, bias),
                 );
                 bias = Bias::Left;
             }
@@ -6060,7 +6994,6 @@ impl MultiBufferSnapshot {
         MultiBufferCursor {
             excerpts,
             diff_transforms,
-            diffs: &self.diffs,
             cached_region: OnceCell::new(),
         }
     }
@@ -7295,6 +8228,53 @@ impl MultiBufferSnapshot {
             );
         }
 
+        if !self.has_review_sources() && !self.unified_review_projections.is_empty() {
+            panic!(
+                "unified review projections should be empty without review sources: {:?}",
+                self.unified_review_projections.keys().collect::<Vec<_>>()
+            );
+        }
+
+        for (buffer_id, projection) in &self.unified_review_projections {
+            for (chunk_index, chunk) in projection.chunks.iter().enumerate() {
+                if projection.chunk_index.get(&chunk.chunk_id) != Some(&chunk_index) {
+                    panic!("missing chunk index for {:?}", chunk.chunk_id);
+                }
+
+                for hunk in &chunk.hunks {
+                    if hunk.chunk_id != chunk.chunk_id {
+                        panic!(
+                            "chunk {:?} contains hunk assigned to {:?}",
+                            chunk.chunk_id, hunk.chunk_id
+                        );
+                    }
+                    if hunk.buffer_id != *buffer_id {
+                        panic!(
+                            "projection for {:?} contains hunk from {:?}",
+                            buffer_id, hunk.buffer_id
+                        );
+                    }
+                }
+            }
+
+            for (excerpt_id, indexes) in &projection.hunks_by_excerpt {
+                for index in indexes {
+                    let Some(hunk) = projection.hunks.get(*index) else {
+                        panic!("invalid unified review hunk index {index}");
+                    };
+                    if hunk.excerpt_id != *excerpt_id {
+                        panic!(
+                            "excerpt index {:?} points to mismatched hunk excerpt {:?}",
+                            excerpt_id, hunk.excerpt_id
+                        );
+                    }
+                    if projection.chunk(hunk.chunk_id).is_none() {
+                        panic!("missing chunk {:?} for projected hunk", hunk.chunk_id);
+                    }
+                }
+            }
+        }
+
         let mut prev_transform: Option<&DiffTransform> = None;
         for item in self.diff_transforms.iter() {
             if let DiffTransform::BufferContent {
@@ -7516,15 +8496,13 @@ where
         let excerpt = self.excerpts.item()?;
         match self.diff_transforms.item()? {
             DiffTransform::DeletedHunk {
-                buffer_id,
+                base_text,
                 base_text_byte_range,
                 has_trailing_newline,
                 hunk_info,
                 ..
             } => {
-                let diff = self.diffs.get(buffer_id)?;
-                let buffer = diff.base_text();
-                let mut rope_cursor = buffer.as_rope().cursor(0);
+                let mut rope_cursor = base_text.as_rope().cursor(0);
                 let buffer_start = rope_cursor.summary::<BD>(base_text_byte_range.start);
                 let buffer_range_len = rope_cursor.summary::<BD>(base_text_byte_range.end);
                 let mut buffer_end = buffer_start;
@@ -7532,7 +8510,7 @@ where
                 let start = self.diff_transforms.start().output_dimension.0;
                 let end = self.diff_transforms.end().output_dimension.0;
                 Some(MultiBufferRegion {
-                    buffer,
+                    buffer: base_text,
                     excerpt,
                     has_trailing_newline: *has_trailing_newline,
                     is_main_buffer: false,
@@ -8245,6 +9223,34 @@ impl MultiBufferRows<'_> {
         self.point = Point::new(row, 0);
         self.cursor.seek(&self.point);
     }
+
+    fn unified_review_diff_status(
+        &self,
+        buffer_id: BufferId,
+        buffer: &BufferSnapshot,
+        row: u32,
+    ) -> Option<DiffHunkStatus> {
+        self.review_diffs.get(&buffer_id)?.iter().find_map(|entry| {
+            if !entry.is_visible {
+                return None;
+            }
+
+            entry
+                .diff
+                .hunks_in_row_range(row..row + 1, buffer)
+                .next()
+                .map(|hunk| DiffHunkStatus {
+                    kind: if hunk.buffer_range.start == hunk.buffer_range.end {
+                        DiffHunkStatusKind::Deleted
+                    } else if hunk.diff_base_byte_range.is_empty() {
+                        DiffHunkStatusKind::Added
+                    } else {
+                        DiffHunkStatusKind::Modified
+                    },
+                    secondary: hunk.secondary_status,
+                })
+        })
+    }
 }
 
 impl Iterator for MultiBufferRows<'_> {
@@ -8360,7 +9366,14 @@ impl Iterator for MultiBufferRows<'_> {
             multibuffer_row: Some(MultiBufferRow(self.point.row)),
             diff_status: region
                 .diff_hunk_status
-                .filter(|_| self.point < region.range.end),
+                .filter(|_| self.point < region.range.end)
+                .or_else(|| {
+                    self.unified_review_diff_status(
+                        region.buffer.remote_id(),
+                        region.buffer,
+                        buffer_point.row,
+                    )
+                }),
             expand_info,
             wrapped_buffer_row: None,
         });
@@ -8528,7 +9541,7 @@ impl<'a> Iterator for MultiBufferChunks<'a> {
                 }
             }
             DiffTransform::DeletedHunk {
-                buffer_id,
+                base_text,
                 base_text_byte_range,
                 has_trailing_newline,
                 ..
@@ -8542,7 +9555,7 @@ impl<'a> Iterator for MultiBufferChunks<'a> {
                 let mut chunks = if let Some((_, mut chunks)) = self
                     .diff_base_chunks
                     .take()
-                    .filter(|(id, _)| id == buffer_id)
+                    .filter(|(id, _)| *id == base_text.remote_id())
                 {
                     if chunks.range().start != base_text_start || chunks.range().end < base_text_end
                     {
@@ -8550,13 +9563,12 @@ impl<'a> Iterator for MultiBufferChunks<'a> {
                     }
                     chunks
                 } else {
-                    let base_buffer = &self.diffs.get(buffer_id)?.base_text();
-                    base_buffer.chunks(base_text_start..base_text_end, self.language_aware)
+                    base_text.chunks(base_text_start..base_text_end, self.language_aware)
                 };
 
                 let chunk = if let Some(chunk) = chunks.next() {
                     self.range.start += chunk.text.len();
-                    self.diff_base_chunks = Some((*buffer_id, chunks));
+                    self.diff_base_chunks = Some((base_text.remote_id(), chunks));
                     chunk
                 } else {
                     debug_assert!(has_trailing_newline);
