@@ -3069,8 +3069,9 @@ impl ConnectionView {
     ) -> Vec<project::ProjectPath> {
         let item = active_pane
             .and_then(|pane| {
-                pane.index_for_item_id(tab.item.item_id())
-                    .and_then(|ix| pane.item_for_index(ix))
+                pane.items()
+                    .find(|i| i.item_id() == tab.item.item_id())
+                    .map(|i| i.as_ref())
             })
             .or_else(|| tab.pane.read(cx).item_for_index(tab.ix));
 
