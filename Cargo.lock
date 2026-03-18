@@ -157,7 +157,6 @@ dependencies = [
  "agent_servers",
  "agent_settings",
  "anyhow",
- "chrono",
  "client",
  "clock",
  "cloud_api_types",
