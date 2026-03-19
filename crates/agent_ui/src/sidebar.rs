@@ -1249,6 +1249,43 @@ impl Sidebar {
         });
     }
 
+    fn close_all_projects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        let workspace_count = multi_workspace.read(cx).workspaces().len();
+        let active_index = multi_workspace.read(cx).active_workspace_index();
+
+        for index in (0..workspace_count).rev() {
+            if index != active_index {
+                multi_workspace.update(cx, |multi_workspace, cx| {
+                    multi_workspace.remove_workspace(index, window, cx);
+                });
+            }
+        }
+
+        let workspace = multi_workspace.read(cx).workspace().clone();
+        let worktree_ids: Vec<_> = workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).id())
+            .collect();
+
+        workspace.update(cx, |workspace, cx| {
+            let project = workspace.project().clone();
+            project.update(cx, |project, cx| {
+                for worktree_id in worktree_ids {
+                    project.remove_worktree(worktree_id, cx);
+                }
+            });
+        });
+
+        self.selection = None;
+    }
+
     fn toggle_collapse(
         &mut self,
         path_list: &PathList,
@@ -1787,6 +1824,22 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let has_query = self.has_filter_query(cx);
+        let has_open_projects = self
+            .multi_workspace
+            .upgrade()
+            .map(|multi_workspace| {
+                let multi_workspace = multi_workspace.read(cx);
+                multi_workspace.workspaces().len() > 1
+                    || multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .project()
+                        .read(cx)
+                        .visible_worktrees(cx)
+                        .next()
+                        .is_some()
+            })
+            .unwrap_or(false);
 
         h_flex()
             .h(Tab::container_height(cx))
@@ -1806,6 +1859,16 @@ impl Sidebar {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.reset_filter_editor_text(window, cx);
                             this.update_entries(cx);
+                        })),
+                )
+            })
+            .when(has_open_projects, |this| {
+                this.child(
+                    IconButton::new("close-all-projects", IconName::Exit)
+                        .shape(IconButtonShape::Square)
+                        .tooltip(Tooltip::text("Close All Projects"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_all_projects(window, cx);
                         })),
                 )
             })
@@ -2406,6 +2469,63 @@ mod tests {
         assert_eq!(
             visible_entries_as_strings(&sidebar, cx),
             vec!["v [project-a]", "  Thread A1"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_close_all_projects_clears_workspaces_and_worktrees(cx: &mut TestAppContext) {
+        let project_a = init_test_project("/project-a", cx).await;
+        let project_b = init_test_project("/project-b", cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project_a, window, cx));
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+
+        let path_list = PathList::new(&[std::path::PathBuf::from("/project-a")]);
+        save_n_test_threads(1, &path_list, cx).await;
+
+        multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.test_add_workspace(project_b, window, cx);
+            mw.activate_index(0, window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec![
+                "v [project-a]",
+                "  Thread 1",
+                "v [project-b]",
+                "  [+ New Thread]"
+            ]
+        );
+
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            sidebar.close_all_projects(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspaces().len()),
+            1,
+            "should keep only the active workspace",
+        );
+
+        let visible_worktree_count = multi_workspace.read_with(cx, |mw, cx| {
+            mw.workspace()
+                .read(cx)
+                .project()
+                .read(cx)
+                .visible_worktrees(cx)
+                .count()
+        });
+        assert_eq!(
+            visible_worktree_count, 0,
+            "active workspace should be emptied of visible worktrees",
+        );
+
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec!["v [Empty Workspace]", "  [+ New Thread]"]
         );
     }
 
