@@ -1,4 +1,5 @@
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use parking_lot::RwLock;
+use std::{ops::Range, sync::Arc};
 
 use super::thread_history::ThreadHistory;
 use acp_thread::{AcpThread, AgentThreadEntry};
@@ -29,8 +30,8 @@ pub struct EntryViewState {
     history: WeakEntity<ThreadHistory>,
     prompt_store: Option<Entity<PromptStore>>,
     entries: Vec<Entry>,
-    prompt_capabilities: Rc<RefCell<acp::PromptCapabilities>>,
-    available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+    prompt_capabilities: Arc<RwLock<acp::PromptCapabilities>>,
+    available_commands: Arc<RwLock<Vec<acp::AvailableCommand>>>,
     agent_name: SharedString,
 }
 
@@ -41,8 +42,8 @@ impl EntryViewState {
         thread_store: Option<Entity<ThreadStore>>,
         history: WeakEntity<ThreadHistory>,
         prompt_store: Option<Entity<PromptStore>>,
-        prompt_capabilities: Rc<RefCell<acp::PromptCapabilities>>,
-        available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+        prompt_capabilities: Arc<RwLock<acp::PromptCapabilities>>,
+        available_commands: Arc<RwLock<Vec<acp::AvailableCommand>>>,
         agent_name: SharedString,
     ) -> Self {
         Self {

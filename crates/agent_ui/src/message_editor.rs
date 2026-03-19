@@ -30,7 +30,8 @@ use project::{CompletionIntent, InlayHint, InlayHintLabel, InlayId, Project, Wor
 use prompt_store::PromptStore;
 use rope::Point;
 use settings::Settings;
-use std::{cell::RefCell, fmt::Write, ops::Range, rc::Rc, sync::Arc};
+use parking_lot::RwLock;
+use std::{fmt::Write, ops::Range, rc::Rc, sync::Arc};
 use theme::ThemeSettings;
 use ui::{ContextMenu, Disclosure, ElevationIndex, prelude::*};
 use util::paths::PathStyle;
@@ -42,8 +43,8 @@ pub struct MessageEditor {
     mention_set: Entity<MentionSet>,
     editor: Entity<Editor>,
     workspace: WeakEntity<Workspace>,
-    prompt_capabilities: Rc<RefCell<acp::PromptCapabilities>>,
-    available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+    prompt_capabilities: Arc<RwLock<acp::PromptCapabilities>>,
+    available_commands: Arc<RwLock<Vec<acp::AvailableCommand>>>,
     agent_name: SharedString,
     thread_store: Option<Entity<ThreadStore>>,
     _subscriptions: Vec<Subscription>,
@@ -64,15 +65,25 @@ impl EventEmitter<MessageEditorEvent> for MessageEditor {}
 
 const COMMAND_HINT_INLAY_ID: InlayId = InlayId::Hint(0);
 
-impl PromptCompletionProviderDelegate for Entity<MessageEditor> {
-    fn supports_images(&self, cx: &App) -> bool {
-        self.read(cx).prompt_capabilities.borrow().image
+/// Delegate that reads capabilities without leasing the `Entity<MessageEditor>`,
+/// avoiding a double-lease panic when pasting text that triggers completion parsing.
+/// Port of upstream fix `9a2ed297dd` (PR #51918).
+struct MessageEditorCompletionDelegate {
+    prompt_capabilities: Arc<RwLock<acp::PromptCapabilities>>,
+    available_commands: Arc<RwLock<Vec<acp::AvailableCommand>>>,
+    has_thread_store: bool,
+    message_editor: WeakEntity<MessageEditor>,
+}
+
+impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
+    fn supports_images(&self, _cx: &App) -> bool {
+        self.prompt_capabilities.read().image
     }
 
-    fn supported_modes(&self, cx: &App) -> Vec<PromptContextType> {
+    fn supported_modes(&self, _cx: &App) -> Vec<PromptContextType> {
         let mut supported = vec![PromptContextType::File, PromptContextType::Symbol];
-        if self.read(cx).prompt_capabilities.borrow().embedded_context {
-            if self.read(cx).thread_store.is_some() {
+        if self.prompt_capabilities.read().embedded_context {
+            if self.has_thread_store {
                 supported.push(PromptContextType::Thread);
             }
             supported.extend(&[
@@ -85,10 +96,9 @@ impl PromptCompletionProviderDelegate for Entity<MessageEditor> {
         supported
     }
 
-    fn available_commands(&self, cx: &App) -> Vec<crate::completion_provider::AvailableCommand> {
-        self.read(cx)
-            .available_commands
-            .borrow()
+    fn available_commands(&self, _cx: &App) -> Vec<crate::completion_provider::AvailableCommand> {
+        self.available_commands
+            .read()
             .iter()
             .map(|cmd| crate::completion_provider::AvailableCommand {
                 name: cmd.name.clone().into(),
@@ -99,7 +109,9 @@ impl PromptCompletionProviderDelegate for Entity<MessageEditor> {
     }
 
     fn confirm_command(&self, cx: &mut App) {
-        self.update(cx, |this, cx| this.send(cx));
+        let _ = self
+            .message_editor
+            .update(cx, |this, cx| this.send(cx));
     }
 }
 
@@ -110,8 +122,8 @@ impl MessageEditor {
         thread_store: Option<Entity<ThreadStore>>,
         history: WeakEntity<ThreadHistory>,
         prompt_store: Option<Entity<PromptStore>>,
-        prompt_capabilities: Rc<RefCell<acp::PromptCapabilities>>,
-        available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+        prompt_capabilities: Arc<RwLock<acp::PromptCapabilities>>,
+        available_commands: Arc<RwLock<Vec<acp::AvailableCommand>>>,
         agent_name: SharedString,
         placeholder: &str,
         mode: EditorMode,
@@ -163,7 +175,12 @@ impl MessageEditor {
         let mention_set =
             cx.new(|_cx| MentionSet::new(project, thread_store.clone(), prompt_store.clone()));
         let completion_provider = Rc::new(PromptCompletionProvider::new(
-            cx.entity(),
+            MessageEditorCompletionDelegate {
+                prompt_capabilities: prompt_capabilities.clone(),
+                available_commands: available_commands.clone(),
+                has_thread_store: thread_store.is_some(),
+                message_editor: cx.weak_entity(),
+            },
             editor.downgrade(),
             mention_set.clone(),
             history,
@@ -244,8 +261,8 @@ impl MessageEditor {
 
     pub fn set_command_state(
         &mut self,
-        prompt_capabilities: Rc<RefCell<acp::PromptCapabilities>>,
-        available_commands: Rc<RefCell<Vec<acp::AvailableCommand>>>,
+        prompt_capabilities: Arc<RwLock<acp::PromptCapabilities>>,
+        available_commands: Arc<RwLock<Vec<acp::AvailableCommand>>>,
         _cx: &mut Context<Self>,
     ) {
         self.prompt_capabilities = prompt_capabilities;
@@ -253,7 +270,7 @@ impl MessageEditor {
     }
 
     fn command_hint(&self, snapshot: &MultiBufferSnapshot) -> Option<Inlay> {
-        let available_commands = self.available_commands.borrow();
+        let available_commands = self.available_commands.read();
         if available_commands.is_empty() {
             return None;
         }
@@ -333,7 +350,7 @@ impl MessageEditor {
                 .text_anchor
         });
 
-        let supports_images = self.prompt_capabilities.borrow().image;
+        let supports_images = self.prompt_capabilities.read().image;
 
         self.mention_set
             .update(cx, |mention_set, cx| {
@@ -414,7 +431,7 @@ impl MessageEditor {
         cx: &mut Context<Self>,
     ) -> Task<Result<(Vec<acp::ContentBlock>, Vec<Entity<Buffer>>)>> {
         let text = self.editor.read(cx).text(cx);
-        let available_commands = self.available_commands.borrow().clone();
+        let available_commands = self.available_commands.read().clone();
         let agent_name = self.agent_name.clone();
         let build_task = self.build_content_blocks(full_mention_content, cx);
 
@@ -441,7 +458,7 @@ impl MessageEditor {
             .mention_set
             .update(cx, |store, cx| store.contents(full_mention_content, cx));
         let editor = self.editor.clone();
-        let supports_embedded_context = self.prompt_capabilities.borrow().embedded_context;
+        let supports_embedded_context = self.prompt_capabilities.read().embedded_context;
 
         cx.spawn(async move |_, cx| {
             let contents = contents.await?;
@@ -821,7 +838,7 @@ impl MessageEditor {
                 }
 
                 if !all_mentions.is_empty() {
-                    let supports_images = self.prompt_capabilities.borrow().image;
+                    let supports_images = self.prompt_capabilities.read().image;
                     let http_client = workspace.read(cx).client().http_client();
 
                     for (anchor, content_len, mention_uri) in all_mentions {
@@ -880,7 +897,7 @@ impl MessageEditor {
             })
             .unwrap_or(false);
 
-        if self.prompt_capabilities.borrow().image
+        if self.prompt_capabilities.read().image
             && has_non_text_content
             && let Some(task) = paste_images_as_context(
                 self.editor.clone(),
@@ -957,7 +974,7 @@ impl MessageEditor {
                     cx,
                 );
             });
-            let supports_images = self.prompt_capabilities.borrow().image;
+            let supports_images = self.prompt_capabilities.read().image;
             tasks.push(self.mention_set.update(cx, |mention_set, cx| {
                 mention_set.confirm_mention_completion(
                     file_name,
@@ -1212,7 +1229,7 @@ impl MessageEditor {
             return;
         };
         let Some(completion) =
-            PromptCompletionProvider::<Entity<MessageEditor>>::completion_for_action(
+            PromptCompletionProvider::<MessageEditorCompletionDelegate>::completion_for_action(
                 PromptContextAction::AddSelections,
                 anchor..anchor,
                 self.editor.downgrade(),
@@ -1234,7 +1251,7 @@ impl MessageEditor {
     }
 
     pub fn add_images_from_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.prompt_capabilities.borrow().image {
+        if !self.prompt_capabilities.read().image {
             return;
         }
 
@@ -1904,9 +1921,9 @@ mod tests {
 
         let project = Project::test(fs.clone(), ["/test".as_ref()], cx).await;
         let thread_store = None;
-        let prompt_capabilities = Rc::new(RefCell::new(acp::PromptCapabilities::default()));
+        let prompt_capabilities = Arc::new(RwLock::new(acp::PromptCapabilities::default()));
         // Start with no available commands - simulating Claude which doesn't support slash commands
-        let available_commands = Rc::new(RefCell::new(vec![]));
+        let available_commands = Arc::new(RwLock::new(vec![]));
 
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -1952,7 +1969,7 @@ mod tests {
         assert!(error_message.contains("Available commands: none"));
 
         // Now simulate Claude providing its list of available commands (which doesn't include file)
-        available_commands.replace(vec![acp::AvailableCommand::new("help", "Get help")]);
+        *available_commands.write() = vec![acp::AvailableCommand::new("help", "Get help")];
 
         // Test that unsupported slash commands trigger an error when we have a list of available commands
         editor.update_in(cx, |editor, window, cx| {
@@ -2067,8 +2084,8 @@ mod tests {
 
         let thread_store = None;
         let history = cx.update(|_window, cx| cx.new(|cx| crate::ThreadHistory::new(None, cx)));
-        let prompt_capabilities = Rc::new(RefCell::new(acp::PromptCapabilities::default()));
-        let available_commands = Rc::new(RefCell::new(vec![
+        let prompt_capabilities = Arc::new(RwLock::new(acp::PromptCapabilities::default()));
+        let available_commands = Arc::new(RwLock::new(vec![
             acp::AvailableCommand::new("quick-math", "2 + 2 = 4 - 1 = 3"),
             acp::AvailableCommand::new("say-hello", "Say hello to whoever you want").input(
                 acp::AvailableCommandInput::Unstructured(acp::UnstructuredCommandInput::new(
@@ -2301,7 +2318,7 @@ mod tests {
 
         let thread_store = cx.new(|cx| ThreadStore::new(cx));
         let history = cx.update(|_window, cx| cx.new(|cx| crate::ThreadHistory::new(None, cx)));
-        let prompt_capabilities = Rc::new(RefCell::new(acp::PromptCapabilities::default()));
+        let prompt_capabilities = Arc::new(RwLock::new(acp::PromptCapabilities::default()));
 
         let (message_editor, editor) = workspace.update_in(&mut cx, |workspace, window, cx| {
             let workspace_handle = cx.weak_entity();
@@ -2359,12 +2376,10 @@ mod tests {
             editor.set_text("", window, cx);
         });
 
-        prompt_capabilities.replace(
-            acp::PromptCapabilities::new()
-                .image(true)
-                .audio(true)
-                .embedded_context(true),
-        );
+        *prompt_capabilities.write() = acp::PromptCapabilities::new()
+            .image(true)
+            .audio(true)
+            .embedded_context(true);
 
         cx.simulate_input("Lorem ");
 

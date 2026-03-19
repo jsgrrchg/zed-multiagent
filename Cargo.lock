@@ -6266,6 +6266,7 @@ name = "feature_flags"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "release_channel",
 ]
 
 [[package]]

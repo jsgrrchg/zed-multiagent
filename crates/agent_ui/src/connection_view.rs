@@ -45,7 +45,7 @@ use rope::Point;
 use serde::{Deserialize, Serialize};
 use settings::{NotifyWhenAgentWaiting, Settings as _, SettingsStore};
 use std::any::Any;
-use std::cell::RefCell;
+use parking_lot::RwLock;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -1304,12 +1304,10 @@ impl ConnectionView {
         cx: &mut Context<Self>,
     ) -> Entity<ThreadView> {
         let agent_name = self.agent.name();
-        let prompt_capabilities = Rc::new(RefCell::new(acp::PromptCapabilities::default()));
-        let available_commands = Rc::new(RefCell::new(vec![]));
+        let prompt_capabilities = Arc::new(RwLock::new(thread.read(cx).prompt_capabilities()));
+        let available_commands = Arc::new(RwLock::new(vec![]));
 
         let action_log = thread.read(cx).action_log().clone();
-
-        prompt_capabilities.replace(thread.read(cx).prompt_capabilities());
 
         let entry_view_state = cx.new(|_| {
             EntryViewState::new(
@@ -1911,9 +1909,8 @@ impl ConnectionView {
             AcpThreadEvent::PromptCapabilitiesUpdated => {
                 if let Some(active) = self.thread_view(&thread_id) {
                     active.update(cx, |active, _cx| {
-                        active
-                            .prompt_capabilities
-                            .replace(thread.read(_cx).prompt_capabilities());
+                        *active.prompt_capabilities.write() =
+                            thread.read(_cx).prompt_capabilities();
                     });
                 }
             }
@@ -1938,7 +1935,7 @@ impl ConnectionView {
                 let has_commands = !available_commands.is_empty();
                 if let Some(active) = self.active_thread() {
                     active.update(cx, |active, _cx| {
-                        active.available_commands.replace(available_commands);
+                        *active.available_commands.write() = available_commands;
                     });
                 }
 

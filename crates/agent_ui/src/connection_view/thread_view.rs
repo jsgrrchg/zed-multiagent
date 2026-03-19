@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use acp_thread::ContentBlock;
 use cloud_api_types::{SubmitAgentThreadFeedbackBody, SubmitAgentThreadFeedbackCommentsBody};
 use editor::actions::OpenExcerpts;
@@ -198,8 +200,8 @@ pub struct ThreadView {
     pub last_token_limit_telemetry: Option<acp_thread::TokenUsageRatio>,
     thread_feedback: ThreadFeedbackState,
     pub list_state: ListState,
-    pub prompt_capabilities: Rc<RefCell<PromptCapabilities>>,
-    pub available_commands: Rc<RefCell<Vec<agent_client_protocol::AvailableCommand>>>,
+    pub prompt_capabilities: Arc<RwLock<PromptCapabilities>>,
+    pub available_commands: Arc<RwLock<Vec<agent_client_protocol::AvailableCommand>>>,
     /// Tracks which tool calls have their content/output expanded.
     /// Used for showing/hiding tool call results, terminal output, etc.
     pub expanded_tool_calls: HashSet<agent_client_protocol::ToolCallId>,
@@ -288,8 +290,8 @@ impl ThreadView {
         model_selector: Option<Entity<ModelSelectorPopover>>,
         profile_selector: Option<Entity<ProfileSelector>>,
         list_state: ListState,
-        prompt_capabilities: Rc<RefCell<PromptCapabilities>>,
-        available_commands: Rc<RefCell<Vec<agent_client_protocol::AvailableCommand>>>,
+        prompt_capabilities: Arc<RwLock<PromptCapabilities>>,
+        available_commands: Arc<RwLock<Vec<agent_client_protocol::AvailableCommand>>>,
         resumed_without_history: bool,
         project: WeakEntity<Project>,
         thread_store: Option<Entity<ThreadStore>>,
@@ -890,7 +892,7 @@ impl ThreadView {
             let logout_supported = text == "/logout"
                 && self
                     .available_commands
-                    .borrow()
+                    .read()
                     .iter()
                     .any(|command| command.name == "logout");
             if can_login && !logout_supported {
@@ -3756,8 +3758,8 @@ impl ThreadView {
     ) -> Entity<ContextMenu> {
         let message_editor = self.message_editor.clone();
         let workspace = self.workspace.clone();
-        let supports_images = self.prompt_capabilities.borrow().image;
-        let supports_embedded_context = self.prompt_capabilities.borrow().embedded_context;
+        let supports_images = self.prompt_capabilities.read().image;
+        let supports_embedded_context = self.prompt_capabilities.read().embedded_context;
 
         let has_editor_selection = workspace
             .upgrade()
