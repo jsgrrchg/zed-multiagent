@@ -27582,7 +27582,8 @@ impl EditorSnapshot {
                                     let mut hunk_ranges_by_source = HashMap::<
                                         multi_buffer::ReviewSourceId,
                                         Vec<Range<Anchor>>,
-                                    >::default();
+                                    >::default(
+                                    );
                                     for chunk_hunk in &chunk.hunks {
                                         hunk_ranges_by_source
                                             .entry(chunk_hunk.source_id.clone())
@@ -27606,10 +27607,11 @@ impl EditorSnapshot {
                                         left.hunk_ranges
                                             .first()
                                             .map(|range| range.start.to_point(buffer_snapshot))
-                                            .cmp(&right
-                                                .hunk_ranges
-                                                .first()
-                                                .map(|range| range.start.to_point(buffer_snapshot)))
+                                            .cmp(
+                                                &right.hunk_ranges.first().map(|range| {
+                                                    range.start.to_point(buffer_snapshot)
+                                                }),
+                                            )
                                             .then_with(|| left.source_id.0.cmp(&right.source_id.0))
                                     });
                                     chunk_sources

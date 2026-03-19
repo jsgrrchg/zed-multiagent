@@ -950,8 +950,19 @@ fn unified_control_sources_for_chunk(
         left.hunk_ranges
             .first()
             .map(|range| range.start.to_point(snapshot))
-            .cmp(&right.hunk_ranges.first().map(|range| range.start.to_point(snapshot)))
-            .then_with(|| left.source.key.session_id.0.cmp(&right.source.key.session_id.0))
+            .cmp(
+                &right
+                    .hunk_ranges
+                    .first()
+                    .map(|range| range.start.to_point(snapshot)),
+            )
+            .then_with(|| {
+                left.source
+                    .key
+                    .session_id
+                    .0
+                    .cmp(&right.source.key.session_id.0)
+            })
     });
     sources
 }
@@ -1611,9 +1622,7 @@ fn render_review_source_selector_button(
     source_count: usize,
 ) -> Button {
     Button::new(button_id, format!("{source_count} agents"))
-        .icon(IconName::ChevronDown)
-        .icon_size(IconSize::Small)
-        .icon_color(Color::Muted)
+        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small).color(Color::Muted))
 }
 
 fn render_review_source_controls(editor: WeakEntity<Editor>, cx: &mut App) -> Option<AnyElement> {
@@ -1732,15 +1741,13 @@ fn render_review_source_selector(
                     }
                     if review_state.sources.len() > 1 {
                         let editor = editor.clone();
-                        menu = menu.separator().entry(
-                            "All (Combined)",
-                            None,
-                            move |_window, cx| {
-                                AgentDiff::global(cx).update(cx, |agent_diff, cx| {
-                                    agent_diff.select_unified_mode(&editor, cx);
+                        menu =
+                            menu.separator()
+                                .entry("All (Combined)", None, move |_window, cx| {
+                                    AgentDiff::global(cx).update(cx, |agent_diff, cx| {
+                                        agent_diff.select_unified_mode(&editor, cx);
+                                    });
                                 });
-                            },
-                        );
                     }
                     menu
                 },
@@ -3139,9 +3146,7 @@ impl AgentDiff {
                 return;
             };
 
-            if selected_source_ix == review_state.selected_source_ix
-                && !review_state.is_unified()
-            {
+            if selected_source_ix == review_state.selected_source_ix && !review_state.is_unified() {
                 return;
             }
 
@@ -3171,11 +3176,7 @@ impl AgentDiff {
         cx.notify();
     }
 
-    fn select_unified_mode(
-        &mut self,
-        editor: &WeakEntity<Editor>,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_unified_mode(&mut self, editor: &WeakEntity<Editor>, cx: &mut Context<Self>) {
         let Some(review_state) = self.reviewing_editors.get_mut(editor) else {
             return;
         };
@@ -3194,12 +3195,7 @@ impl AgentDiff {
             return;
         };
 
-        self.apply_unified_review_sources(
-            &editor_entity,
-            &review_state,
-            workspace.downgrade(),
-            cx,
-        );
+        self.apply_unified_review_sources(&editor_entity, &review_state, workspace.downgrade(), cx);
         cx.notify();
     }
 
@@ -3336,8 +3332,14 @@ impl AgentDiff {
             .get(&editor.downgrade())
             .is_some_and(|review_state| review_state.is_unified());
 
-        let review_result =
-            review(&editor, &thread, &workspace.weak_handle(), is_unified, window, cx);
+        let review_result = review(
+            &editor,
+            &thread,
+            &workspace.weak_handle(),
+            is_unified,
+            window,
+            cx,
+        );
 
         if matches!(review_result, PostReviewState::AllReviewed)
             && let Some(curr_buffer) = editor.read(cx).buffer().read(cx).as_singleton()
@@ -5092,11 +5094,8 @@ mod tests {
             assert!(chunks[0].has_conflict);
             assert_eq!(chunks[0].hunks.len(), 2);
 
-            let control_sources = unified_control_sources_for_chunk(
-                &review_state,
-                &snapshot,
-                chunks[0].chunk_id,
-            );
+            let control_sources =
+                unified_control_sources_for_chunk(&review_state, &snapshot, chunks[0].chunk_id);
             let control_keys = control_sources
                 .iter()
                 .map(|source| source.source.key.clone())

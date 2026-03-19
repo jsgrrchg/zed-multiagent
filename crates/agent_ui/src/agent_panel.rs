@@ -6263,8 +6263,9 @@ impl AgentPanel {
                     .size(IconSize::Small)
                     .color(icon_color)
             } else {
-                let icon_name = selected_agent_builtin_icon.unwrap_or(IconName::ZedAgent);
-                Icon::new(icon_name).size(IconSize::Small).color(icon_color)
+                Icon::new(selected_agent_builtin_icon)
+                    .size(IconSize::Small)
+                    .color(icon_color)
             };
 
             let agent_selector_button = Button::new("agent-selector-trigger", selected_agent_label)

@@ -5329,14 +5329,17 @@ async fn test_transition_from_single_diff_to_unified_review_with_edit(cx: &mut T
     // Agent A edits the buffer (changes "def" → "dEf").
     buffer.update(cx, |buffer, cx| {
         buffer
-            .edit([(text::Point::new(1, 1)..text::Point::new(1, 2), "E")], None, cx)
+            .edit(
+                [(text::Point::new(1, 1)..text::Point::new(1, 2), "E")],
+                None,
+                cx,
+            )
             .unwrap();
     });
 
     // Create diff_a against the original base text (simulating agent A's review diff).
-    let diff_a = cx.new(|cx| {
-        BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
-    });
+    let diff_a = cx
+        .new(|cx| BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx));
     cx.run_until_parked();
 
     let multibuffer = cx.new(|cx| {
@@ -5366,9 +5369,8 @@ async fn test_transition_from_single_diff_to_unified_review_with_edit(cx: &mut T
     });
 
     // Create diff_b against the same base text.
-    let diff_b = cx.new(|cx| {
-        BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx)
-    });
+    let diff_b = cx
+        .new(|cx| BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx));
     cx.run_until_parked();
 
     let source_a = ReviewSourceId::new("thread_a");
@@ -5426,10 +5428,7 @@ async fn test_transition_from_single_diff_to_unified_review_with_edit(cx: &mut T
         text.contains("dEf"),
         "buffer edit from agent A should be present"
     );
-    assert!(
-        text.contains("new_line"),
-        "third edit should be present"
-    );
+    assert!(text.contains("new_line"), "third edit should be present");
     assert!(
         snapshot.review_diffs.contains_key(&buffer_id),
         "review_diffs should still be active after edit"

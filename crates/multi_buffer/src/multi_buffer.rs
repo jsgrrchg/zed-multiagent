@@ -275,13 +275,12 @@ impl UnifiedReviewProjection {
     }
 
     fn chunk(&self, chunk_id: UnifiedReviewChunkId) -> Option<&UnifiedReviewChunk> {
-        self.chunk_index.get(&chunk_id).map(|index| &self.chunks[*index])
+        self.chunk_index
+            .get(&chunk_id)
+            .map(|index| &self.chunks[*index])
     }
 
-    fn rows_overlap(
-        row_range: &Range<MultiBufferRow>,
-        query_rows: &Range<MultiBufferRow>,
-    ) -> bool {
+    fn rows_overlap(row_range: &Range<MultiBufferRow>, query_rows: &Range<MultiBufferRow>) -> bool {
         if query_rows.start >= query_rows.end {
             return false;
         }
@@ -4759,24 +4758,25 @@ impl MultiBufferSnapshot {
             let source_id = entry.source_id.clone();
             let source_color = entry.source_color;
             let target_buffer_id = buffer_id;
-            let hunks_iter = self.lift_buffer_metadata(query_range.clone(), |buffer, buffer_range| {
-                if buffer.remote_id() != target_buffer_id {
-                    return None;
-                }
-                let buffer_start = buffer.anchor_before(buffer_range.start);
-                let buffer_end = buffer.anchor_after(buffer_range.end);
-                Some(
-                    entry
-                        .diff
-                        .hunks_intersecting_range(buffer_start..buffer_end, buffer)
-                        .filter_map(move |hunk| {
-                            if hunk.is_created_file() {
-                                return None;
-                            }
-                            Some((hunk.range.clone(), hunk))
-                        }),
-                )
-            });
+            let hunks_iter =
+                self.lift_buffer_metadata(query_range.clone(), |buffer, buffer_range| {
+                    if buffer.remote_id() != target_buffer_id {
+                        return None;
+                    }
+                    let buffer_start = buffer.anchor_before(buffer_range.start);
+                    let buffer_end = buffer.anchor_after(buffer_range.end);
+                    Some(
+                        entry
+                            .diff
+                            .hunks_intersecting_range(buffer_start..buffer_end, buffer)
+                            .filter_map(move |hunk| {
+                                if hunk.is_created_file() {
+                                    return None;
+                                }
+                                Some((hunk.range.clone(), hunk))
+                            }),
+                    )
+                });
 
             for (range, hunk, excerpt) in hunks_iter {
                 let end_row = if range.end.column == 0 {
@@ -4785,24 +4785,26 @@ impl MultiBufferSnapshot {
                     range.end.row + 1
                 };
 
-                let word_diffs =
-                    if !hunk.base_word_diffs.is_empty() || !hunk.buffer_word_diffs.is_empty() {
-                        let mut word_diffs = Vec::new();
-                        if self.show_deleted_hunks {
-                            let hunk_start_offset =
-                                Anchor::in_buffer(excerpt.id, hunk.buffer_range.start)
-                                    .to_offset(self);
-                            word_diffs.extend(hunk.base_word_diffs.iter().map(|diff| {
-                                hunk_start_offset + diff.start..hunk_start_offset + diff.end
-                            }));
-                        }
-                        word_diffs.extend(hunk.buffer_word_diffs.into_iter().map(|diff| {
-                            Anchor::range_in_buffer(excerpt.id, diff).to_offset(self)
+                let word_diffs = if !hunk.base_word_diffs.is_empty()
+                    || !hunk.buffer_word_diffs.is_empty()
+                {
+                    let mut word_diffs = Vec::new();
+                    if self.show_deleted_hunks {
+                        let hunk_start_offset =
+                            Anchor::in_buffer(excerpt.id, hunk.buffer_range.start).to_offset(self);
+                        word_diffs.extend(hunk.base_word_diffs.iter().map(|diff| {
+                            hunk_start_offset + diff.start..hunk_start_offset + diff.end
                         }));
-                        word_diffs
-                    } else {
-                        Vec::new()
-                    };
+                    }
+                    word_diffs.extend(
+                        hunk.buffer_word_diffs
+                            .into_iter()
+                            .map(|diff| Anchor::range_in_buffer(excerpt.id, diff).to_offset(self)),
+                    );
+                    word_diffs
+                } else {
+                    Vec::new()
+                };
 
                 let status_kind = if hunk.buffer_range.start == hunk.buffer_range.end {
                     DiffHunkStatusKind::Deleted
@@ -4969,7 +4971,10 @@ impl MultiBufferSnapshot {
 
         let mut hunks_by_excerpt = HashMap::<ExcerptId, Vec<usize>>::default();
         for (index, hunk) in all_hunks.iter().enumerate() {
-            hunks_by_excerpt.entry(hunk.excerpt_id).or_default().push(index);
+            hunks_by_excerpt
+                .entry(hunk.excerpt_id)
+                .or_default()
+                .push(index);
         }
         let chunk_index = chunks
             .iter()
