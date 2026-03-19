@@ -108,6 +108,7 @@ ui.workspace = true
 ui_input.workspace = true
 url.workspace = true
 util.workspace = true
+vim_mode_setting.workspace = true
 uuid.workspace = true
 watch.workspace = true
 workspace.workspace = true

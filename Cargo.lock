@@ -416,6 +416,7 @@ dependencies = [
  "url",
  "util",
  "uuid",
+ "vim_mode_setting",
  "watch",
  "workspace",
  "zed_actions",
