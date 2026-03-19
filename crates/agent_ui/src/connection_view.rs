@@ -1154,6 +1154,7 @@ impl ConnectionView {
                 Ok(AgentConnectedState {
                     connection,
                     history,
+                    ..
                 }) => (connection, history),
                 Err(err) => {
                     this.update_in(cx, |this, window, cx| {

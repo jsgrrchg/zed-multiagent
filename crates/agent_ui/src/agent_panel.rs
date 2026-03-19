@@ -3350,14 +3350,10 @@ impl AgentPanel {
                     .read(cx)
                     .history()?
                     .clone();
-                if history.read(cx).has_session_list() {
-                    Some(History::AgentThreads {
-                        agent: agent.clone(),
-                        view: self.create_thread_history_view(agent, history, window, cx),
-                    })
-                } else {
-                    None
-                }
+                Some(History::AgentThreads {
+                    agent: agent.clone(),
+                    view: self.create_thread_history_view(agent, history, window, cx),
+                })
             }
         }
     }

@@ -87,6 +87,22 @@ fn fuzzy_match_positions(query: &str, text: &str) -> Option<Vec<usize>> {
     }
 }
 
+fn archive_empty_state_message(
+    has_history: bool,
+    is_empty: bool,
+    has_query: bool,
+) -> Option<&'static str> {
+    if !is_empty {
+        None
+    } else if !has_history {
+        Some("This agent does not support viewing archived threads.")
+    } else if has_query {
+        Some("No threads match your search.")
+    } else {
+        Some("No archived threads yet.")
+    }
+}
+
 pub enum ThreadsArchiveViewEvent {
     Close,
     OpenThread {
@@ -179,7 +195,12 @@ impl ThreadsArchiveView {
         let task = connection.read(cx).wait_for_connection();
         self._refresh_history_task = cx.spawn(async move |this, cx| {
             if let Some(state) = task.await.log_err() {
-                this.update(cx, |this, cx| this.set_history(state.history, cx))
+                let history = if state.supports_history {
+                    Some(state.history)
+                } else {
+                    None
+                };
+                this.update(cx, |this, cx| this.set_history(history, cx))
                     .ok();
             }
         });
@@ -187,14 +208,17 @@ impl ThreadsArchiveView {
         cx.notify();
     }
 
-    fn set_history(&mut self, history: Entity<ThreadHistory>, cx: &mut Context<Self>) {
-        self._history_subscription = cx.observe(&history, |this, _, cx| {
-            this.update_items(cx);
-        });
-        history.update(cx, |history, cx| {
-            history.refresh_full_history(cx);
-        });
-        self.history = Some(history);
+    fn set_history(&mut self, history: Option<Entity<ThreadHistory>>, cx: &mut Context<Self>) {
+        self._history_subscription = Subscription::new(|| {});
+        if let Some(history) = history.as_ref() {
+            self._history_subscription = cx.observe(history, |this, _, cx| {
+                this.update_items(cx);
+            });
+            history.update(cx, |history, cx| {
+                history.refresh_full_history(cx);
+            });
+        }
+        self.history = history;
         self.is_loading = false;
         self.update_items(cx);
         cx.notify();
@@ -622,6 +646,7 @@ impl Render for ThreadsArchiveView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.items.is_empty();
         let has_query = !self.filter_editor.read(cx).text(cx).is_empty();
+        let has_history = self.history.is_some();
 
         let content = if self.is_loading {
             v_flex()
@@ -635,24 +660,14 @@ impl Render for ThreadsArchiveView {
                         .with_rotate_animation(2),
                 )
                 .into_any_element()
-        } else if is_empty && has_query {
+        } else if let Some(message) = archive_empty_state_message(has_history, is_empty, has_query)
+        {
             v_flex()
                 .flex_1()
                 .justify_center()
                 .items_center()
                 .child(
-                    Label::new("No threads match your search.")
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
-                )
-                .into_any_element()
-        } else if is_empty {
-            v_flex()
-                .flex_1()
-                .justify_center()
-                .items_center()
-                .child(
-                    Label::new("No archived threads yet.")
+                    Label::new(message)
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )

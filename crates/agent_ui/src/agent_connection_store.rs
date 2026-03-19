@@ -26,6 +26,7 @@ pub enum AgentConnectionEntry {
 pub struct AgentConnectedState {
     pub connection: Rc<dyn AgentConnection>,
     pub history: Entity<ThreadHistory>,
+    pub supports_history: bool,
 }
 
 impl AgentConnectionEntry {
@@ -39,7 +40,13 @@ impl AgentConnectionEntry {
 
     pub fn history(&self) -> Option<&Entity<ThreadHistory>> {
         match self {
-            AgentConnectionEntry::Connected(state) => Some(&state.history),
+            AgentConnectionEntry::Connected(state) => {
+                if state.supports_history {
+                    Some(&state.history)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -179,10 +186,13 @@ impl AgentConnectionStore {
         let connect_task = server.connect(delegate, cx);
         let connect_task = cx.spawn(async move |_this, cx| match connect_task.await {
             Ok(connection) => cx.update(|cx| {
-                let history = cx.new(|cx| ThreadHistory::new(connection.session_list(cx), cx));
+                let session_list = connection.session_list(cx);
+                let supports_history = session_list.is_some();
+                let history = cx.new(|cx| ThreadHistory::new(session_list, cx));
                 Ok(AgentConnectedState {
                     connection,
                     history,
+                    supports_history,
                 })
             }),
             Err(err) => match err.downcast::<LoadError>() {
