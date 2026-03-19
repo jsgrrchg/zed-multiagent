@@ -1,4 +1,6 @@
-use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
+use crate::{
+    AgentServer, AgentServerDelegate, CLAUDE_AGENT_NAME, CODEX_NAME, GEMINI_NAME, load_proxy_env,
+};
 use acp_thread::AgentConnection;
 use agent_client_protocol as acp;
 use anyhow::{Context as _, Result};
@@ -7,9 +9,7 @@ use credentials_provider::CredentialsProvider;
 use fs::Fs;
 use gpui::{App, AppContext as _, SharedString, Task};
 use language_model::{ApiKey, EnvVar};
-use project::agent_server_store::{
-    AllAgentServersSettings, CLAUDE_AGENT_NAME, CODEX_NAME, ExternalAgentServerName, GEMINI_NAME,
-};
+use project::agent_server_store::{AllAgentServersSettings, ExternalAgentServerName};
 use settings::{SettingsStore, update_settings_file};
 use std::{rc::Rc, sync::Arc};
 use ui::IconName;
