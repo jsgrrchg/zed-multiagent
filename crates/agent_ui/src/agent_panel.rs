@@ -5540,6 +5540,8 @@ impl AgentPanel {
                             .action("Profiles", Box::new(ManageProfiles::default()))
                             .action("Settings", Box::new(OpenSettings))
                             .separator()
+                            .action("Toggle Threads Sidebar", Box::new(ToggleWorkspaceSidebar))
+                            .separator()
                             .action(full_screen_label, Box::new(ToggleZoom));
 
                         if has_auth_methods {
