@@ -961,32 +961,56 @@ impl NativeAgent {
         }
 
         let id = thread.read(cx).id().clone();
-        let Some(session) = self.sessions.get_mut(&id) else {
+        let Some((project_id, draft_prompt)) = self.sessions.get(&id).map(|session| {
+            (
+                session.project_id,
+                session.acp_thread.read(cx).draft_prompt().map(Vec::from),
+            )
+        }) else {
             return;
         };
 
-        let project_id = session.project_id;
-        let Some(state) = self.projects.get(&project_id) else {
+        let Some(folder_paths) = self.folder_paths_for_project(project_id, cx) else {
             return;
         };
 
-        let folder_paths = PathList::new(
+        let save_task = self.spawn_thread_save(id.clone(), thread, draft_prompt, folder_paths, cx);
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.pending_save = save_task;
+        }
+    }
+
+    fn folder_paths_for_project(&self, project_id: EntityId, cx: &App) -> Option<PathList> {
+        let state = self.projects.get(&project_id)?;
+        Some(PathList::new(
             &state
                 .project
                 .read(cx)
                 .visible_worktrees(cx)
                 .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
                 .collect::<Vec<_>>(),
-        );
+        ))
+    }
 
-        let draft_prompt = session.acp_thread.read(cx).draft_prompt().map(Vec::from);
+    fn spawn_thread_save(
+        &self,
+        id: acp::SessionId,
+        thread: Entity<Thread>,
+        draft_prompt: Option<Vec<acp::ContentBlock>>,
+        folder_paths: PathList,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        if thread.read(cx).is_empty() {
+            return Task::ready(());
+        }
+
         let database_future = ThreadsDatabase::connect(cx);
         let db_thread = thread.update(cx, |thread, cx| {
             thread.set_draft_prompt(draft_prompt);
             thread.to_db(cx)
         });
         let thread_store = self.thread_store.clone();
-        session.pending_save = cx.spawn(async move |_, cx| {
+        cx.spawn(async move |_, cx| {
             let Some(database) = database_future.await.map_err(|err| anyhow!(err)).log_err() else {
                 return;
             };
@@ -996,7 +1020,7 @@ impl NativeAgent {
                 .await
                 .log_err();
             thread_store.update(cx, |store, cx| store.reload(cx));
-        });
+        })
     }
 
     fn send_mcp_prompt(
@@ -1427,18 +1451,37 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         session_id: &acp::SessionId,
         cx: &mut App,
     ) -> Task<Result<()>> {
-        self.0.update(cx, |agent, _cx| {
-            let project_id = agent.sessions.get(session_id).map(|s| s.project_id);
-            agent.sessions.remove(session_id);
+        self.0.update(cx, |agent, cx| {
+            let Some(session) = agent.sessions.remove(session_id) else {
+                return Task::ready(Ok(()));
+            };
 
-            if let Some(project_id) = project_id {
-                let has_remaining = agent.sessions.values().any(|s| s.project_id == project_id);
-                if !has_remaining {
-                    agent.projects.remove(&project_id);
-                }
+            let project_id = session.project_id;
+            let save_task = agent
+                .folder_paths_for_project(project_id, cx)
+                .map(|folder_paths| {
+                    let draft_prompt = session.acp_thread.read(cx).draft_prompt().map(Vec::from);
+                    agent.spawn_thread_save(
+                        session_id.clone(),
+                        session.thread,
+                        draft_prompt,
+                        folder_paths,
+                        cx,
+                    )
+                });
+
+            let has_remaining = agent.sessions.values().any(|s| s.project_id == project_id);
+            if !has_remaining {
+                agent.projects.remove(&project_id);
             }
-        });
-        Task::ready(Ok(()))
+
+            cx.spawn(async move |_, _| {
+                if let Some(save_task) = save_task {
+                    save_task.await;
+                }
+                Ok(())
+            })
+        })
     }
 
     fn auth_methods(&self) -> &[acp::AuthMethod] {
@@ -2804,6 +2847,85 @@ mod internal_tests {
                 .expect("scroll position should be restored after reload");
             assert_eq!(scroll.item_ix, 5);
             assert_eq!(scroll.offset_in_item, gpui::px(12.5));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_close_session_saves_latest_draft_prompt(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/", json!({ "a": {} })).await;
+        let project = Project::test(fs.clone(), [path!("/a").as_ref()], cx).await;
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let agent = cx.update(|cx| {
+            NativeAgent::new(thread_store.clone(), Templates::new(), None, fs.clone(), cx)
+        });
+        let connection = Rc::new(NativeAgentConnection(agent.clone()));
+
+        let model = Arc::new(FakeLanguageModel::with_id_and_thinking(
+            "fake-corp",
+            "custom-model-id",
+            "Custom Model Display Name",
+            false,
+        ));
+        let provider = Arc::new(
+            FakeLanguageModelProvider::new(
+                LanguageModelProviderId::from("fake-corp".to_string()),
+                LanguageModelProviderName::from("Fake Corp".to_string()),
+            )
+            .with_models(vec![model.clone()]),
+        );
+        cx.update(|cx| {
+            LanguageModelRegistry::global(cx).update(cx, |registry, cx| {
+                registry.register_provider(provider, cx);
+            });
+        });
+        agent.update(cx, |agent, cx| agent.models.refresh_list(cx));
+
+        let acp_thread = cx
+            .update(|cx| {
+                connection
+                    .clone()
+                    .new_session(project.clone(), Path::new("/a"), cx)
+            })
+            .await
+            .unwrap();
+        let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
+
+        let selector = connection.model_selector(&session_id).unwrap();
+        cx.update(|cx| selector.select_model(acp::ModelId::new("fake-corp/custom-model-id"), cx))
+            .await
+            .unwrap();
+
+        let send = acp_thread.update(cx, |thread, cx| thread.send(vec!["Hello".into()], cx));
+        let send = cx.foreground_executor().spawn(send);
+        cx.run_until_parked();
+        model.send_last_completion_stream_text_chunk("Response.");
+        model.end_last_completion_stream();
+        send.await.unwrap();
+        cx.run_until_parked();
+
+        let latest_draft = vec![
+            acp::ContentBlock::Text(acp::TextContent::new("Keep this unsaved draft")),
+            acp::ContentBlock::Text(acp::TextContent::new(" before closing")),
+        ];
+        acp_thread.update(cx, |thread, _cx| {
+            thread.set_draft_prompt(Some(latest_draft.clone()));
+        });
+
+        cx.update(|cx| connection.clone().close_session(&session_id, cx))
+            .await
+            .unwrap();
+        drop(acp_thread);
+
+        let reloaded_acp_thread = agent
+            .update(cx, |agent, cx| {
+                agent.open_thread(session_id.clone(), project.clone(), cx)
+            })
+            .await
+            .unwrap();
+        reloaded_acp_thread.read_with(cx, |thread, _| {
+            assert_eq!(thread.draft_prompt(), Some(latest_draft.as_slice()));
         });
     }
 
