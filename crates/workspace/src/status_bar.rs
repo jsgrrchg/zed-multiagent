@@ -1,4 +1,4 @@
-use crate::{ItemHandle, Pane};
+use crate::{ItemHandle, MultiWorkspace, Pane, ToggleWorkspaceSidebar};
 use gpui::{
     AnyView, App, Context, Decorations, Entity, IntoElement, ParentElement, Render, Styled,
     Subscription, Window,
@@ -79,6 +79,32 @@ impl StatusBar {
             .gap_1()
             .overflow_x_hidden()
             .children(self.right_items.iter().rev().map(|item| item.to_any()))
+    }
+    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        h_flex()
+            .gap_0p5()
+            .child(
+                IconButton::new(
+                    "toggle-workspace-sidebar",
+                    IconName::ThreadsSidebarLeftClosed,
+                )
+                .icon_size(IconSize::Small)
+                .when(self.sidebar_has_notifications, |this| {
+                    this.indicator(Indicator::dot().color(Color::Accent))
+                        .indicator_border_color(Some(cx.theme().colors().status_bar_background))
+                })
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action("Open Threads Sidebar", &ToggleWorkspaceSidebar, cx)
+                })
+                .on_click(move |_, window, cx| {
+                    if let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() {
+                        multi_workspace.update(cx, |multi_workspace, cx| {
+                            multi_workspace.toggle_sidebar(window, cx);
+                        });
+                    }
+                }),
+            )
+            .child(Divider::vertical().color(ui::DividerColor::Border))
     }
 }
 
