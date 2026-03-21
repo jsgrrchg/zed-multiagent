@@ -2287,6 +2287,35 @@ impl Project {
         self.worktree_store.read(cx).visible_worktrees(cx)
     }
 
+    pub fn default_agent_worktree_roots(&self, cx: &App) -> Vec<PathBuf> {
+        let mut worktrees = self.visible_worktrees(cx).collect::<Vec<_>>();
+        worktrees.sort_by(|left, right| {
+            left.read(cx)
+                .is_single_file()
+                .cmp(&right.read(cx).is_single_file())
+        });
+
+        worktrees
+            .into_iter()
+            .filter_map(|worktree| {
+                let worktree = worktree.read(cx);
+                let path = worktree.abs_path();
+                if worktree.is_single_file() {
+                    Some(path.parent()?.to_path_buf())
+                } else {
+                    Some(path.to_path_buf())
+                }
+            })
+            .collect()
+    }
+
+    pub fn default_agent_server_cwd(&self, cx: &App) -> PathBuf {
+        self.default_agent_worktree_roots(cx)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| paths::home_dir().to_path_buf())
+    }
+
     #[inline]
     pub fn worktree_for_root_name(&self, root_name: &str, cx: &App) -> Option<Entity<Worktree>> {
         self.visible_worktrees(cx)
