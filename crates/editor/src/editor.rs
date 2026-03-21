@@ -3023,9 +3023,11 @@ impl Editor {
                 for (range, text) in edits {
                     let edit_start_row = range.start.text_anchor.to_point(snapshot).row;
                     let old_end_row = range.end.text_anchor.to_point(snapshot).row;
-                    let inserted_newline_count =
-                        text.as_ref().chars().filter(|character| *character == '\n').count()
-                            as u32;
+                    let inserted_newline_count = text
+                        .as_ref()
+                        .chars()
+                        .filter(|character| *character == '\n')
+                        .count() as u32;
                     let deleted_newline_count = old_end_row - edit_start_row;
                     let preview_end_row = edit_start_row + inserted_newline_count;
 
@@ -8362,7 +8364,6 @@ impl Editor {
                 }
             }
         }
-
     }
 
     pub fn accept_next_word_edit_prediction(
