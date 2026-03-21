@@ -8445,6 +8445,7 @@ mod tests {
         fn connect(
             &self,
             _delegate: AgentServerDelegate,
+            _project: Entity<Project>,
             _cx: &mut App,
         ) -> Task<gpui::Result<Rc<dyn acp_thread::AgentConnection>>> {
             self.connect_attempts.fetch_add(1, Ordering::SeqCst);
@@ -8470,6 +8471,7 @@ mod tests {
         fn connect(
             &self,
             _delegate: AgentServerDelegate,
+            _project: Entity<Project>,
             cx: &mut App,
         ) -> Task<gpui::Result<Rc<dyn acp_thread::AgentConnection>>> {
             cx.foreground_executor().spawn(async move {

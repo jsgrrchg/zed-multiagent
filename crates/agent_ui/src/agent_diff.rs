@@ -1621,8 +1621,11 @@ fn render_review_source_selector_button(
     button_id: impl Into<ElementId>,
     source_count: usize,
 ) -> Button {
-    Button::new(button_id, format!("{source_count} agents"))
-        .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small).color(Color::Muted))
+    Button::new(button_id, format!("{source_count} agents")).end_icon(
+        Icon::new(IconName::ChevronDown)
+            .size(IconSize::Small)
+            .color(Color::Muted),
+    )
 }
 
 fn render_review_source_controls(editor: WeakEntity<Editor>, cx: &mut App) -> Option<AnyElement> {

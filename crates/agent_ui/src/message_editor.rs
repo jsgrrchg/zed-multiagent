@@ -26,11 +26,11 @@ use gpui::{
     KeyContext, SharedString, Subscription, Task, TextStyle, WeakEntity,
 };
 use language::{Buffer, Language, language_settings::InlayHintKind};
+use parking_lot::RwLock;
 use project::{CompletionIntent, InlayHint, InlayHintLabel, InlayId, Project, Worktree};
 use prompt_store::PromptStore;
 use rope::Point;
 use settings::Settings;
-use parking_lot::RwLock;
 use std::{fmt::Write, ops::Range, rc::Rc, sync::Arc};
 use theme::ThemeSettings;
 use ui::{ContextMenu, Disclosure, ElevationIndex, prelude::*};
@@ -109,9 +109,7 @@ impl PromptCompletionProviderDelegate for MessageEditorCompletionDelegate {
     }
 
     fn confirm_command(&self, cx: &mut App) {
-        let _ = self
-            .message_editor
-            .update(cx, |this, cx| this.send(cx));
+        let _ = self.message_editor.update(cx, |this, cx| this.send(cx));
     }
 }
 
@@ -1678,7 +1676,7 @@ fn find_matching_bracket(text: &str, open: char, close: char) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::Arc};
+    use std::{ops::Range, path::Path, sync::Arc};
 
     use acp_thread::MentionUri;
     use agent::{ThreadStore, outline};
@@ -1696,6 +1694,7 @@ mod tests {
     };
     use language_model::LanguageModelRegistry;
     use lsp::{CompletionContext, CompletionTriggerKind};
+    use parking_lot::RwLock;
     use project::{CompletionIntent, Project, ProjectPath};
     use serde_json::json;
 
@@ -1707,8 +1706,25 @@ mod tests {
     use crate::completion_provider::{PromptCompletionProviderDelegate, PromptContextType};
     use crate::{
         connection_view::tests::init_test,
-        message_editor::{Mention, MessageEditor, parse_mention_links},
+        message_editor::{
+            Mention, MessageEditor, MessageEditorCompletionDelegate, parse_mention_links,
+        },
     };
+
+    fn supported_modes_for_test(
+        message_editor: &Entity<MessageEditor>,
+        cx: &App,
+    ) -> Vec<PromptContextType> {
+        let weak_editor = message_editor.downgrade();
+        let delegate =
+            message_editor.read_with(cx, |editor, _cx| MessageEditorCompletionDelegate {
+                prompt_capabilities: editor.prompt_capabilities.clone(),
+                available_commands: editor.available_commands.clone(),
+                has_thread_store: editor.thread_store.is_some(),
+                message_editor: weak_editor,
+            });
+        delegate.supported_modes(cx)
+    }
 
     #[test]
     fn test_parse_mention_links() {
@@ -2832,9 +2848,8 @@ mod tests {
                     cx,
                 );
                 // Enable embedded context so files are actually included
-                editor
-                    .prompt_capabilities
-                    .replace(acp::PromptCapabilities::new().embedded_context(true));
+                *editor.prompt_capabilities.write() =
+                    acp::PromptCapabilities::new().embedded_context(true);
                 editor
             })
         });
@@ -3066,14 +3081,13 @@ mod tests {
         });
 
         message_editor.update(cx, |editor, _cx| {
-            editor
-                .prompt_capabilities
-                .replace(acp::PromptCapabilities::new().embedded_context(true));
+            *editor.prompt_capabilities.write() =
+                acp::PromptCapabilities::new().embedded_context(true);
         });
 
         let supported_modes = {
             let app = cx.app.borrow();
-            message_editor.supported_modes(&app)
+            supported_modes_for_test(&message_editor, &app)
         };
 
         assert!(
@@ -3120,14 +3134,13 @@ mod tests {
         });
 
         message_editor.update(cx, |editor, _cx| {
-            editor
-                .prompt_capabilities
-                .replace(acp::PromptCapabilities::new().embedded_context(true));
+            *editor.prompt_capabilities.write() =
+                acp::PromptCapabilities::new().embedded_context(true);
         });
 
         let supported_modes = {
             let app = cx.app.borrow();
-            message_editor.supported_modes(&app)
+            supported_modes_for_test(&message_editor, &app)
         };
 
         assert!(
@@ -3282,9 +3295,8 @@ mod tests {
         );
 
         message_editor.update(cx, |editor, _cx| {
-            editor
-                .prompt_capabilities
-                .replace(acp::PromptCapabilities::new().embedded_context(true))
+            *editor.prompt_capabilities.write() =
+                acp::PromptCapabilities::new().embedded_context(true)
         });
 
         let content = message_editor
