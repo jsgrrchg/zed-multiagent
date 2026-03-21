@@ -1,4 +1,5 @@
-use shell_command_parser::extract_terminal_command_prefix;
+use acp_thread::PermissionPattern;
+use shell_command_parser::{extract_commands, extract_terminal_command_prefix};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -48,6 +49,15 @@ fn extract_command_prefix(command: &str) -> Option<CommandPrefix> {
 /// This is a deliberate security decision: we only allow pattern-based "always allow"
 /// rules for well-known command names (like `cargo`, `npm`, `git`), not for arbitrary
 /// scripts or absolute paths which could be manipulated by an attacker.
+pub fn extract_terminal_permission_pattern(command: &str) -> Option<PermissionPattern> {
+    let pattern = extract_terminal_pattern(command)?;
+    let display_name = extract_terminal_pattern_display(command)?;
+    Some(PermissionPattern {
+        pattern,
+        display_name: display_name.into(),
+    })
+}
+
 pub fn extract_terminal_pattern(command: &str) -> Option<String> {
     let prefix = extract_command_prefix(command)?;
     let tokens = prefix.normalized_tokens;
@@ -69,6 +79,26 @@ pub fn extract_terminal_pattern(command: &str) -> Option<String> {
 pub fn extract_terminal_pattern_display(command: &str) -> Option<String> {
     let prefix = extract_command_prefix(command)?;
     Some(prefix.display)
+}
+
+/// Extracts patterns for all commands in a pipeline, deduplicated in order.
+pub fn extract_all_terminal_patterns(command: &str) -> Vec<PermissionPattern> {
+    let Some(commands) = extract_commands(command) else {
+        return Vec::new();
+    };
+
+    let mut results = Vec::new();
+    for command in &commands {
+        let Some(permission_pattern) = extract_terminal_permission_pattern(command) else {
+            continue;
+        };
+        if results.contains(&permission_pattern) {
+            continue;
+        }
+        results.push(permission_pattern);
+    }
+
+    results
 }
 
 pub fn extract_path_pattern(path: &str) -> Option<String> {
