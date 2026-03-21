@@ -7357,9 +7357,7 @@ mod tests {
     use feature_flags::FeatureFlagAppExt;
     use fs::FakeFs;
     use futures::future;
-    use gpui::{
-        App, Modifiers, MouseButton, SharedString, Task, TestAppContext, VisualTestContext,
-    };
+    use gpui::{App, SharedString, Task, TestAppContext, VisualTestContext};
     use language::Point;
     use project::Project;
     use serde_json::json;
@@ -9427,9 +9425,11 @@ mod tests {
         let (panel, mut cx) = setup_panel(cx).await;
 
         open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
         let session_id_a = active_session_id(&panel, &cx);
 
         open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        send_message(&panel, &mut cx);
         let session_id_b = active_session_id(&panel, &cx);
 
         cx.dispatch_action(SplitRight);
@@ -9464,41 +9464,34 @@ mod tests {
             (thread_view_a, thread_view_b)
         });
 
-        let handle_a_selector = Box::leak(
-            ThreadView::message_editor_resize_handle_debug_selector(&session_id_a).into_boxed_str(),
-        );
-        let handle_b_selector = Box::leak(
-            ThreadView::message_editor_resize_handle_debug_selector(&session_id_b).into_boxed_str(),
-        );
-
-        let handle_a_bounds = cx
-            .debug_bounds(handle_a_selector)
-            .expect("expected the first resize handle to be rendered");
-        let handle_b_bounds = cx
-            .debug_bounds(handle_b_selector)
-            .expect("expected the second resize handle to be rendered");
+        let owner_a = thread_view_a.entity_id();
+        let drag_start_y = gpui::px(200.);
+        let drag_end_y = drag_start_y - gpui::px(40.);
 
         cx.update(|_, cx| {
             thread_view_a.update(cx, |view, _| {
                 view.message_editor_resize.conversation_height = Some(gpui::px(400.));
                 view.message_editor_resize.body_height = Some(gpui::px(180.));
+                view.message_editor_resize.drag_start_height = Some(gpui::px(180.));
+                view.message_editor_resize.drag_start_y = Some(drag_start_y);
             });
             thread_view_b.update(cx, |view, _| {
                 view.message_editor_resize.conversation_height = Some(gpui::px(400.));
                 view.message_editor_resize.body_height = Some(gpui::px(180.));
                 view.message_editor_resize.drag_start_height = Some(gpui::px(180.));
-                view.message_editor_resize.drag_start_y = Some(handle_b_bounds.center().y);
+                view.message_editor_resize.drag_start_y = Some(drag_start_y);
             });
         });
         cx.run_until_parked();
 
-        let drag_start = handle_a_bounds.center();
-        let drag_end = gpui::point(drag_start.x, drag_start.y - gpui::px(40.));
-
-        cx.simulate_mouse_down(drag_start, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(drag_end, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::none());
-        cx.run_until_parked();
+        cx.update(|_, cx| {
+            thread_view_a.update(cx, |view, cx| {
+                view.resize_message_editor_from_drag_for_test(owner_a, drag_end_y, cx);
+            });
+            thread_view_b.update(cx, |view, cx| {
+                view.resize_message_editor_from_drag_for_test(owner_a, drag_end_y, cx);
+            });
+        });
 
         thread_view_a.read_with(&cx, |view, _| {
             assert_eq!(

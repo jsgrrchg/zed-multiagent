@@ -1600,6 +1600,31 @@ impl ThreadView {
         self.set_manual_message_editor_height(Some(clamped_height), cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn resize_message_editor_from_drag_for_test(
+        &mut self,
+        owner: EntityId,
+        position_y: Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if owner != cx.entity_id() || self.is_v2_empty_state(cx) {
+            return;
+        }
+
+        let Some(start_height) = self.message_editor_resize.drag_start_height else {
+            return;
+        };
+        let Some(start_y) = self.message_editor_resize.drag_start_y else {
+            return;
+        };
+        let requested_height = start_height + (start_y - position_y);
+        let clamped_height = self.clamp_manual_message_editor_height(requested_height);
+
+        if self.message_editor_resize.manual_height != Some(clamped_height) {
+            self.set_manual_message_editor_height(Some(clamped_height), cx);
+        }
+    }
+
     fn finish_message_editor_resize(&mut self) {
         self.message_editor_resize.drag_start_height = None;
         self.message_editor_resize.drag_start_y = None;

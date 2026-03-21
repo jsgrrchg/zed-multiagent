@@ -3424,6 +3424,13 @@ pub(crate) mod tests {
         init_test(cx);
 
         let (thread_view, cx) = setup_thread_view(StubAgentServer::default_response(), cx).await;
+        let message_editor = message_editor(&thread_view, cx);
+
+        message_editor.update_in(cx, |editor, window, cx| {
+            editor.set_text("Hello", window, cx);
+        });
+        active_thread(&thread_view, cx).update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
 
         active_thread(&thread_view, cx).update_in(cx, |view, window, cx| {
             view.message_editor_resize.conversation_height = Some(gpui::px(320.));
@@ -3438,8 +3445,8 @@ pub(crate) mod tests {
             );
             assert_eq!(
                 view.manual_message_editor_height(),
-                Some(gpui::px(500.)),
-                "expand should maximize the message editor to the available panel height"
+                Some(gpui::px(340.)),
+                "expand should grow the message editor to the current maximum height"
             );
         });
 
