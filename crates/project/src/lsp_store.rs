@@ -1716,9 +1716,17 @@ impl LocalLspStore {
                     let prettier = lsp_store.read_with(cx, |lsp_store, _cx| {
                         lsp_store.prettier_store().unwrap().downgrade()
                     })?;
-                    let diff = prettier_store::format_with_prettier(&prettier, &buffer.handle, cx)
-                        .await
-                        .transpose()?;
+                    let diff =
+                        match prettier_store::format_with_prettier(&prettier, &buffer.handle, cx)
+                            .await
+                            .transpose()
+                        {
+                            Ok(diff) => diff,
+                            Err(err) => {
+                                zlog::error!(logger => "Formatter failed, skipping: {err:#}");
+                                continue;
+                            }
+                        };
                     let Some(diff) = diff else {
                         zlog::trace!(logger => "No changes");
                         continue;
@@ -1738,7 +1746,7 @@ impl LocalLspStore {
                     zlog::trace!(logger => "formatting");
                     let _timer = zlog::time!(logger => "Formatting buffer via external command");
 
-                    let diff = Self::format_via_external_command(
+                    let diff = match Self::format_via_external_command(
                         buffer,
                         &command,
                         arguments.as_deref(),
@@ -1747,7 +1755,13 @@ impl LocalLspStore {
                     .await
                     .with_context(|| {
                         format!("Failed to format buffer via external command: {}", command)
-                    })?;
+                    }) {
+                        Ok(diff) => diff,
+                        Err(err) => {
+                            zlog::error!(logger => "Formatter failed, skipping: {err:#}");
+                            continue;
+                        }
+                    };
                     let Some(diff) = diff else {
                         zlog::trace!(logger => "No changes");
                         continue;
@@ -1803,7 +1817,7 @@ impl LocalLspStore {
                         language_server.name()
                     );
 
-                    let edits = if let Some(ranges) = buffer.ranges.as_ref() {
+                    let edits_result = if let Some(ranges) = buffer.ranges.as_ref() {
                         zlog::trace!(logger => "formatting ranges");
                         Self::format_ranges_via_lsp(
                             &lsp_store,
@@ -1815,7 +1829,7 @@ impl LocalLspStore {
                             cx,
                         )
                         .await
-                        .context("Failed to format ranges via language server")?
+                        .context("Failed to format ranges via language server")
                     } else {
                         zlog::trace!(logger => "formatting full");
                         Self::format_via_lsp(
@@ -1827,7 +1841,15 @@ impl LocalLspStore {
                             cx,
                         )
                         .await
-                        .context("failed to format via language server")?
+                        .context("failed to format via language server")
+                    };
+
+                    let edits = match edits_result {
+                        Ok(edits) => edits,
+                        Err(err) => {
+                            zlog::error!(logger => "Formatter failed, skipping: {err:#}");
+                            continue;
+                        }
                     };
 
                     if edits.is_empty() {
