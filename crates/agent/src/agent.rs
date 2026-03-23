@@ -1016,7 +1016,7 @@ impl NativeAgent {
         let thread_store = self.thread_store.clone();
         cx.spawn(async move |_, cx| {
             let Some(database) = database_future.await.map_err(|err| anyhow!(err)).log_err() else {
-                return;
+                return Ok(());
             };
             let db_thread = db_thread.await;
             database
@@ -1458,6 +1458,11 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
         cx: &mut App,
     ) -> Task<Result<()>> {
         self.0.update(cx, |agent, cx| {
+            let thread = agent.sessions.get(session_id).map(|s| s.thread.clone());
+            if let Some(thread) = thread {
+                agent.save_thread(thread, cx);
+            }
+
             let Some(session) = agent.sessions.remove(session_id) else {
                 return Task::ready(Ok(()));
             };
@@ -2783,7 +2788,9 @@ mod internal_tests {
 
         cx.run_until_parked();
 
-        // Set a draft prompt with rich content blocks before saving.
+        // Set a draft prompt with rich content blocks and scroll position
+        // AFTER run_until_parked, so the only save that captures these
+        // changes is the one performed by close_session itself.
         let draft_blocks = vec![
             acp::ContentBlock::Text(acp::TextContent::new("Check out ")),
             acp::ContentBlock::ResourceLink(acp::ResourceLink::new("b.md", uri.to_string())),
@@ -2798,8 +2805,6 @@ mod internal_tests {
                 offset_in_item: gpui::px(12.5),
             }));
         });
-        thread.update(cx, |_thread, cx| cx.notify());
-        cx.run_until_parked();
 
         // Close the session so it can be reloaded from disk.
         cx.update(|cx| connection.clone().close_session(&session_id, cx))
@@ -2896,7 +2901,6 @@ mod internal_tests {
             });
         });
         agent.update(cx, |agent, cx| agent.models.refresh_list(cx));
-
         let acp_thread = cx
             .update(|cx| {
                 connection
@@ -2906,7 +2910,6 @@ mod internal_tests {
             .await
             .unwrap();
         let session_id = acp_thread.read_with(cx, |thread, _| thread.session_id().clone());
-
         let selector = connection.model_selector(&session_id).unwrap();
         cx.update(|cx| selector.select_model(acp::ModelId::new("fake-corp/custom-model-id"), cx))
             .await
