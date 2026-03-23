@@ -32,7 +32,8 @@ use ui::{
 use util::ResultExt as _;
 use util::path_list::PathList;
 use workspace::{
-    MultiWorkspace, MultiWorkspaceEvent, ToggleWorkspaceSidebar, Workspace, multi_workspace_enabled,
+    MoveWorkspaceToNewWindow, MultiWorkspace, MultiWorkspaceEvent, ToggleWorkspaceSidebar,
+    Workspace, multi_workspace_enabled,
 };
 use zed_actions::editor::{MoveDown, MoveUp};
 
@@ -995,6 +996,7 @@ impl Sidebar {
             IconName::ChevronDown
         };
         let workspace_for_new_thread = workspace.clone();
+        let workspace_for_move = workspace.clone();
         let workspace_for_remove = workspace.clone();
         // let workspace_for_activate = workspace.clone();
 
@@ -1073,6 +1075,30 @@ impl Sidebar {
                 h_flex()
                     .when(workspace_count > 1, |this| {
                         this.child(
+                            IconButton::new(
+                                SharedString::from(format!("{id_prefix}project-header-move-{ix}",)),
+                                IconName::ArrowUpRight,
+                            )
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(|_, cx| {
+                                Tooltip::for_action(
+                                    "Move to New Window",
+                                    &MoveWorkspaceToNewWindow,
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.move_workspace_to_new_window(
+                                        &workspace_for_move,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
                             IconButton::new(
                                 SharedString::from(format!(
                                     "{id_prefix}project-header-remove-{ix}",
@@ -1301,6 +1327,28 @@ impl Sidebar {
                 return;
             };
             multi_workspace.remove_workspace(index, window, cx);
+        });
+    }
+
+    fn move_workspace_to_new_window(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            let Some(index) = multi_workspace
+                .workspaces()
+                .iter()
+                .position(|w| w == workspace)
+            else {
+                return;
+            };
+            multi_workspace.move_workspace_to_new_window(index, window, cx);
         });
     }
 

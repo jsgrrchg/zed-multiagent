@@ -8,6 +8,7 @@ use project::{DisableAiSettings, Project};
 use settings::Settings;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::Arc;
 use ui::prelude::*;
 use util::ResultExt;
 
@@ -28,12 +29,19 @@ actions!(
         NextWorkspaceInWindow,
         /// Switches to the previous workspace within the current window.
         PreviousWorkspaceInWindow,
+        /// Moves the active workspace to a new window.
+        MoveWorkspaceToNewWindow,
         /// Toggles the workspace switcher sidebar.
         ToggleWorkspaceSidebar,
         /// Moves focus to or from the workspace sidebar without closing it.
         FocusWorkspaceSidebar,
     ]
 );
+
+enum WorkspaceRemovalDisposition {
+    DeleteFromPersistence,
+    MoveToNewWindow,
+}
 
 pub enum MultiWorkspaceEvent {
     ActiveWorkspaceChanged,
@@ -460,9 +468,15 @@ impl MultiWorkspace {
         }));
     }
 
-    pub fn remove_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn take_workspace(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        disposition: WorkspaceRemovalDisposition,
+    ) -> Option<Entity<Workspace>> {
         if self.workspaces.len() <= 1 || index >= self.workspaces.len() {
-            return;
+            return None;
         }
 
         let removed_workspace = self.workspaces.remove(index);
@@ -473,25 +487,36 @@ impl MultiWorkspace {
             self.active_workspace_index -= 1;
         }
 
-        // Clear session_id and cancel any in-flight serialization on the
-        // removed workspace. Without this, a pending throttle timer from
-        // `serialize_workspace` could fire and write the old session_id
-        // back to the DB, resurrecting the workspace on next launch.
-        removed_workspace.update(cx, |workspace, _cx| {
-            workspace.session_id.take();
-            workspace._schedule_serialize_workspace.take();
-            workspace._serialize_workspace_task.take();
-        });
+        match disposition {
+            WorkspaceRemovalDisposition::DeleteFromPersistence => {
+                // Clear session_id and cancel any in-flight serialization on the
+                // removed workspace. Without this, a pending throttle timer from
+                // `serialize_workspace` could fire and write the old session_id
+                // back to the DB, resurrecting the workspace on next launch.
+                removed_workspace.update(cx, |workspace, _cx| {
+                    workspace.session_id.take();
+                    workspace._schedule_serialize_workspace.take();
+                    workspace._serialize_workspace_task.take();
+                });
 
-        if let Some(workspace_id) = removed_workspace.read(cx).database_id() {
-            self.pending_removal_tasks.retain(|task| !task.is_ready());
-            self.pending_removal_tasks
-                .push(cx.background_spawn(async move {
-                    crate::persistence::DB
-                        .delete_workspace_by_id(workspace_id)
-                        .await
-                        .log_err();
-                }));
+                if let Some(workspace_id) = removed_workspace.read(cx).database_id() {
+                    self.pending_removal_tasks.retain(|task| !task.is_ready());
+                    self.pending_removal_tasks
+                        .push(cx.background_spawn(async move {
+                            crate::persistence::DB
+                                .delete_workspace_by_id(workspace_id)
+                                .await
+                                .log_err();
+                        }));
+                }
+            }
+            WorkspaceRemovalDisposition::MoveToNewWindow => {
+                // Cancel pending tasks tied to the old window before attaching
+                // this workspace to a new one.
+                removed_workspace.update(cx, |workspace, _cx| {
+                    workspace.prepare_for_window_transfer();
+                });
+            }
         }
 
         self.serialize(cx);
@@ -501,6 +526,61 @@ impl MultiWorkspace {
         ));
         cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
         cx.notify();
+
+        Some(removed_workspace)
+    }
+
+    pub fn remove_workspace(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.take_workspace(
+            index,
+            window,
+            cx,
+            WorkspaceRemovalDisposition::DeleteFromPersistence,
+        );
+    }
+
+    pub fn move_workspace_to_new_window(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.take_workspace(
+            index,
+            window,
+            cx,
+            WorkspaceRemovalDisposition::MoveToNewWindow,
+        ) else {
+            return;
+        };
+
+        let app_state: Arc<crate::AppState> = workspace.read(cx).app_state().clone();
+
+        cx.defer(move |cx| {
+            let options = (app_state.build_window_options)(None, cx);
+            let Ok(window_handle) = cx.open_window(options, |window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.finish_window_transfer(window, cx);
+                });
+                cx.new(|cx| MultiWorkspace::new(workspace.clone(), window, cx))
+            }) else {
+                return;
+            };
+
+            let _ = window_handle.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        });
+    }
+
+    fn move_active_workspace_to_new_window(
+        &mut self,
+        _: &MoveWorkspaceToNewWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = self.active_workspace_index;
+        self.move_workspace_to_new_window(index, window, cx);
     }
 
     pub fn open_project(
@@ -567,6 +647,7 @@ impl Render for MultiWorkspace {
                         this.activate_previous_workspace(window, cx);
                     },
                 ))
+                .on_action(cx.listener(Self::move_active_workspace_to_new_window))
                 .child(
                     div()
                         .flex()

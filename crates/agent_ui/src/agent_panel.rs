@@ -6889,6 +6889,15 @@ impl Render for AgentPanel {
         // - Font size works as expected and can be changed with cmd-+/cmd-
         // - Scrolling in all views works as expected
         // - Files can be dropped into the panel
+        if multi_workspace_enabled(cx) {
+            let sidebar = find_or_create_sidebar_for_window(window, cx);
+            if self.sidebar != sidebar {
+                self.sidebar = sidebar;
+            }
+        } else if self.sidebar.is_some() {
+            self.sidebar = None;
+        }
+
         let content = v_flex()
             .relative()
             .size_full()

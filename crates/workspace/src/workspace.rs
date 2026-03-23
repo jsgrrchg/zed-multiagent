@@ -27,8 +27,8 @@ mod workspace_settings;
 pub use crate::notifications::NotificationFrame;
 pub use dock::{Panel, PanelButtonContextMenuAction};
 pub use multi_workspace::{
-    DraggedSidebar, FocusWorkspaceSidebar, MultiWorkspace, MultiWorkspaceEvent,
-    NewWorkspaceInWindow, NextWorkspaceInWindow, PreviousWorkspaceInWindow,
+    DraggedSidebar, FocusWorkspaceSidebar, MoveWorkspaceToNewWindow, MultiWorkspace,
+    MultiWorkspaceEvent, NewWorkspaceInWindow, NextWorkspaceInWindow, PreviousWorkspaceInWindow,
     SIDEBAR_RESIZE_HANDLE_SIZE, ToggleWorkspaceSidebar, multi_workspace_enabled,
 };
 pub use path_list::{PathList, SerializedPathList};
@@ -6044,6 +6044,18 @@ impl Workspace {
             bounds_task.await;
             serialize_task.await;
         })
+    }
+
+    pub(crate) fn prepare_for_window_transfer(&mut self) {
+        self._schedule_serialize_workspace.take();
+        self._serialize_workspace_task.take();
+        self.bounds_save_task_queued.take();
+    }
+
+    pub(crate) fn finish_window_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_for_window_transfer();
+        self.save_window_bounds(window, cx).detach();
+        self._serialize_workspace_task = Some(self.serialize_workspace_internal(window, cx));
     }
 
     pub fn root_paths(&self, cx: &App) -> Vec<Arc<Path>> {
