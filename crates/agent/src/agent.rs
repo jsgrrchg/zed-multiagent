@@ -82,7 +82,7 @@ struct Session {
     /// The ACP thread that handles protocol communication
     acp_thread: Entity<acp_thread::AcpThread>,
     project_id: EntityId,
-    pending_save: Task<()>,
+    pending_save: Task<Result<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -387,7 +387,7 @@ impl NativeAgent {
                 acp_thread: acp_thread.clone(),
                 project_id,
                 _subscriptions: subscriptions,
-                pending_save: Task::ready(()),
+                pending_save: Task::ready(Ok(())),
             },
         );
 
@@ -1003,9 +1003,9 @@ impl NativeAgent {
         draft_prompt: Option<Vec<acp::ContentBlock>>,
         folder_paths: PathList,
         cx: &mut Context<Self>,
-    ) -> Task<()> {
+    ) -> Task<Result<()>> {
         if thread.read(cx).is_empty() {
-            return Task::ready(());
+            return Task::ready(Ok(()));
         }
 
         let database_future = ThreadsDatabase::connect(cx);
@@ -1024,6 +1024,7 @@ impl NativeAgent {
                 .await
                 .log_err();
             thread_store.update(cx, |store, cx| store.reload(cx));
+            Ok(())
         })
     }
 
@@ -1488,7 +1489,7 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
 
             cx.spawn(async move |_, _| {
                 if let Some(save_task) = save_task {
-                    save_task.await;
+                    save_task.await?;
                 }
                 Ok(())
             })
