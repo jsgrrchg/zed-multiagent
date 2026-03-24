@@ -1081,6 +1081,10 @@ impl TitleBar {
             has_subscription_period
         });
 
+        let current_organization = user_store.current_organization();
+        let business_organization = current_organization
+            .as_ref()
+            .filter(|organization| !organization.is_personal);
         PopoverMenu::new("user-menu")
             .anchor(Corner::TopRight)
             .menu(move |window, cx| {
@@ -1167,7 +1171,15 @@ impl TitleBar {
                                 }
                             });
                     this.trigger_with_tooltip(
-                        ButtonLike::new("user-menu").children(avatar),
+                        ButtonLike::new("user-menu").child(
+                            h_flex()
+                                .when_some(business_organization, |this, organization| {
+                                    this.gap_2().child(
+                                        Label::new(&organization.name).size(LabelSize::Small),
+                                    )
+                                })
+                                .children(avatar),
+                        ),
                         Tooltip::text("Toggle User Menu"),
                     )
                 } else {
