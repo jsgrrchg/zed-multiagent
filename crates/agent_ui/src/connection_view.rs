@@ -1,3 +1,4 @@
+use crate::DEFAULT_THREAD_TITLE;
 use acp_thread::{
     AcpThread, AcpThreadEvent, AgentSessionInfo, AgentThreadEntry, AssistantMessage,
     AssistantMessageChunk, AuthRequired, LoadError, MentionUri, PermissionOptionChoice,
@@ -722,7 +723,7 @@ impl ConnectionView {
 
     pub fn item_tab_title(&self, cx: &App) -> SharedString {
         self.item_thread(cx)
-            .map(|thread_view| thread_view.read(cx).thread.read(cx).title())
+            .and_then(|thread_view| thread_view.read(cx).thread.read(cx).title())
             .unwrap_or_else(|| self.title(cx))
     }
 
@@ -1011,7 +1012,7 @@ impl ConnectionView {
                 (
                     Some(thread.session_id().clone()),
                     thread.cwd().cloned(),
-                    Some(thread.title()),
+                    thread.title(),
                 )
             })
             .unwrap_or((None, None, None));
@@ -1595,8 +1596,8 @@ impl ConnectionView {
             ServerState::Connected(_) => self
                 .parent_thread(cx)
                 .or_else(|| self.active_thread().cloned())
-                .map(|thread_view| thread_view.read(cx).thread.read(cx).title())
-                .unwrap_or_else(|| "New Thread".into()),
+                .and_then(|thread_view| thread_view.read(cx).thread.read(cx).title())
+                .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
             ServerState::Loading(_) => "Loading…".into(),
             ServerState::LoadError { error, .. } => match error {
                 LoadError::Unsupported { .. } => format!("Upgrade {}", self.agent.name()).into(),
@@ -1847,8 +1848,9 @@ impl ConnectionView {
                 );
             }
             AcpThreadEvent::TitleUpdated => {
-                let title = thread.read(cx).title();
-                if let Some(active_thread) = self.thread_view(&thread_id) {
+                if let Some(title) = thread.read(cx).title()
+                    && let Some(active_thread) = self.thread_view(&thread_id)
+                {
                     let title_editor = active_thread.read(cx).title_editor.clone();
                     title_editor.update(cx, |editor, cx| {
                         if editor.text(cx) != title {
@@ -4766,7 +4768,7 @@ pub(crate) mod tests {
         cx.new(|cx| {
             AcpThread::new(
                 None,
-                name,
+                Some(name.into()),
                 None,
                 connection,
                 project,
@@ -4954,7 +4956,7 @@ pub(crate) mod tests {
             Task::ready(Ok(cx.new(|cx| {
                 AcpThread::new(
                     None,
-                    "AuthGatedAgent",
+                    None,
                     Some(cwd.to_path_buf()),
                     self,
                     project,
@@ -5024,7 +5026,7 @@ pub(crate) mod tests {
                 let action_log = cx.new(|_| ActionLog::new(project.clone()));
                 AcpThread::new(
                     None,
-                    "SaboteurAgentConnection",
+                    None,
                     Some(cwd.to_path_buf()),
                     self,
                     project,
@@ -5090,7 +5092,7 @@ pub(crate) mod tests {
                 let action_log = cx.new(|_| ActionLog::new(project.clone()));
                 AcpThread::new(
                     None,
-                    "RefusalAgentConnection",
+                    None,
                     Some(cwd.to_path_buf()),
                     self,
                     project,
@@ -5166,7 +5168,7 @@ pub(crate) mod tests {
             let thread = cx.new(|cx| {
                 AcpThread::new(
                     None,
-                    "CwdCapturingConnection",
+                    None,
                     Some(cwd.to_path_buf()),
                     self.clone(),
                     project,
@@ -5201,7 +5203,7 @@ pub(crate) mod tests {
             let thread = cx.new(|cx| {
                 AcpThread::new(
                     None,
-                    "CwdCapturingConnection",
+                    None,
                     Some(cwd.to_path_buf()),
                     self.clone(),
                     project,
@@ -6939,7 +6941,7 @@ pub(crate) mod tests {
             assert_eq!(editor.text(cx), "My Custom Title");
         });
         thread.read_with(cx, |thread, _cx| {
-            assert_eq!(thread.title().as_ref(), "My Custom Title");
+            assert_eq!(thread.title(), Some("My Custom Title".into()));
         });
     }
 
@@ -7024,7 +7026,7 @@ pub(crate) mod tests {
         cx.new(|cx| {
             AcpThread::new(
                 parent_session_id,
-                "Test Thread",
+                None,
                 None,
                 connection,
                 project,
@@ -7529,7 +7531,7 @@ pub(crate) mod tests {
             let thread = cx.new(|cx| {
                 AcpThread::new(
                     None,
-                    "CloseCapableConnection",
+                    Some("CloseCapableConnection".into()),
                     Some(cwd.to_path_buf()),
                     self,
                     project,

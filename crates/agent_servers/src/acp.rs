@@ -162,7 +162,6 @@ impl AgentSessionList for AcpSessionList {
 pub async fn connect(
     server_name: SharedString,
     project: Entity<Project>,
-    display_name: SharedString,
     command: AgentServerCommand,
     default_mode: Option<acp::SessionModeId>,
     default_model: Option<acp::ModelId>,
@@ -172,7 +171,6 @@ pub async fn connect(
     let conn = AcpConnection::stdio(
         server_name,
         project,
-        display_name,
         command.clone(),
         default_mode,
         default_model,
@@ -189,7 +187,6 @@ impl AcpConnection {
     pub async fn stdio(
         server_name: SharedString,
         project: Entity<Project>,
-        display_name: SharedString,
         command: AgentServerCommand,
         default_mode: Option<acp::SessionModeId>,
         default_model: Option<acp::ModelId>,
@@ -313,6 +310,7 @@ impl AcpConnection {
             .map(|info| info.name.into())
             // Otherwise, just use the name
             .unwrap_or_else(|| server_name.clone());
+        let display_name = server_name.clone();
 
         let session_list = if response
             .agent_capabilities
@@ -663,7 +661,7 @@ impl AgentConnection for AcpConnection {
             let thread: Entity<AcpThread> = cx.new(|cx| {
                 AcpThread::new(
                     None,
-                    self.display_name.clone(),
+                    None,
                     Some(cwd),
                     self.clone(),
                     project,
@@ -718,7 +716,6 @@ impl AgentConnection for AcpConnection {
         let cwd = cwd.to_path_buf();
         let mcp_servers = mcp_servers_for_project(&project, cx);
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
-        let title = title.unwrap_or_else(|| self.display_name.clone());
         let thread: Entity<AcpThread> = cx.new(|cx| {
             AcpThread::new(
                 None,
@@ -798,7 +795,6 @@ impl AgentConnection for AcpConnection {
         let cwd = cwd.to_path_buf();
         let mcp_servers = mcp_servers_for_project(&project, cx);
         let action_log = cx.new(|_| ActionLog::new(project.clone()));
-        let title = title.unwrap_or_else(|| self.display_name.clone());
         let thread: Entity<AcpThread> = cx.new(|cx| {
             AcpThread::new(
                 None,

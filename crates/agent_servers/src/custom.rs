@@ -292,11 +292,6 @@ impl AgentServer for CustomAgentServer {
         cx: &mut App,
     ) -> Task<Result<Rc<dyn AgentConnection>>> {
         let name = self.name();
-        let display_name = delegate
-            .store
-            .read(cx)
-            .agent_display_name(&ExternalAgentServerName(name.clone()))
-            .unwrap_or_else(|| name.clone());
         let default_mode = self.default_mode(cx);
         let default_model = self.default_model(cx);
         let is_registry_agent = is_registry_agent(&name, cx);
@@ -374,7 +369,6 @@ impl AgentServer for CustomAgentServer {
             let connection = crate::acp::connect(
                 name,
                 project,
-                display_name,
                 command,
                 default_mode,
                 default_model,

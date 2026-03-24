@@ -2,7 +2,7 @@ use crate::connection_view::agent_thread_tab_status;
 use crate::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
 };
-use crate::{Agent, AgentPanel, AgentPanelEvent, NewThread};
+use crate::{Agent, AgentPanel, AgentPanelEvent, DEFAULT_THREAD_TITLE, NewThread};
 use action_log::DiffStats;
 use agent::ThreadStore;
 use agent_client_protocol as acp;
@@ -460,7 +460,9 @@ impl Sidebar {
 
                 let icon = thread_view_ref.agent_icon;
                 let icon_from_external_svg = thread_view_ref.agent_icon_from_external_svg.clone();
-                let title = thread.title();
+                let title = thread
+                    .title()
+                    .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
                 let session_id = thread.session_id().clone();
                 let is_background =
                     agent_panel_ref.is_background_thread(&session_id, &agent_type, cx);
@@ -4551,7 +4553,7 @@ mod tests {
         // ── 5. Opening a thread in a non-active workspace is ignored ──────────
         let connection_b2 = StubAgentConnection::new();
         connection_b2.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
-            acp::ContentChunk::new("New thread".into()),
+            acp::ContentChunk::new(DEFAULT_THREAD_TITLE.into()),
         )]);
         open_thread_with_connection(&panel_b, connection_b2, cx);
         send_message(&panel_b, cx);

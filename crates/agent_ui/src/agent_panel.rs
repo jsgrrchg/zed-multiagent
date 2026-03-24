@@ -26,6 +26,7 @@ use zed_actions::agent::{
     ResolveConflictedFilesWithAgent, ResolveConflictsWithAgent, ReviewBranchDiff,
 };
 
+use crate::DEFAULT_THREAD_TITLE;
 use crate::agent_diff::AgentDiff;
 use crate::ui::{AcpOnboardingModal, ClaudeCodeOnboardingModal, HoldForDefault};
 use crate::{
@@ -101,7 +102,6 @@ use zed_actions::{
 
 const AGENT_PANEL_KEY: &str = "agent_panel";
 const RECENTLY_UPDATED_MENU_LIMIT: usize = 6;
-const DEFAULT_THREAD_TITLE: &str = "New Thread";
 
 actions!(agent_panel, [SplitLeft, SplitRight, SplitUp, SplitDown]);
 
@@ -2493,11 +2493,9 @@ impl AgentPanel {
                 Some(SerializedActiveThread {
                     session_id: thread.session_id().0.to_string(),
                     agent_type,
-                    title: if title.as_ref() != DEFAULT_THREAD_TITLE {
-                        Some(title.to_string())
-                    } else {
-                        None
-                    },
+                    title: title
+                        .filter(|title| title.as_ref() != DEFAULT_THREAD_TITLE)
+                        .map(|title| title.to_string()),
                     cwd: None,
                 })
             });
@@ -5335,7 +5333,12 @@ impl AgentPanel {
                         .child(title_editor);
 
                     if is_generating_title {
-                        container
+                        div()
+                            .child(
+                                Label::new(DEFAULT_THREAD_TITLE)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            )
                             .with_animation(
                                 "generating_title",
                                 Animation::new(Duration::from_secs(2))

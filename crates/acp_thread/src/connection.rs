@@ -696,7 +696,7 @@ mod test_support {
             let thread = cx.new(|cx| {
                 AcpThread::new(
                     None,
-                    "Test",
+                    None,
                     Some(cwd.to_path_buf()),
                     self.clone(),
                     project,
