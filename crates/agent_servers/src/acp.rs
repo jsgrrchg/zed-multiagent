@@ -198,8 +198,13 @@ impl AcpConnection {
         let mut child =
             builder.build_std_command(Some(command.path.display().to_string()), &command.args);
         child.envs(command.env.iter().flatten());
-        let cwd = project.update(cx, |project, cx| project.default_agent_server_cwd(cx));
-        child.current_dir(cwd);
+        if let Some(cwd) = project.update(cx, |project, cx| {
+            project
+                .is_local()
+                .then(|| project.default_agent_server_cwd(cx))
+        }) {
+            child.current_dir(cwd);
+        }
         let mut child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
 
         let stdout = child.stdout.take().context("Failed to take stdout")?;
