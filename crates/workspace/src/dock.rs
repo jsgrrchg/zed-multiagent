@@ -541,7 +541,10 @@ impl Dock {
                             active_panel.panel_id() == Entity::entity_id(&panel)
                         });
 
-                    this.remove_panel(&panel, window, cx);
+                    if !this.remove_panel(&panel, window, cx) {
+                        // Panel was already moved from this dock
+                        return;
+                    }
 
                     new_dock.update(cx, |new_dock, cx| {
                         new_dock.remove_panel(&panel, window, cx);
