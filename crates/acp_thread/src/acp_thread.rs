@@ -2090,6 +2090,15 @@ impl AcpThread {
         cx.notify();
     }
 
+    pub fn clear_plan(&mut self, cx: &mut Context<Self>) {
+        if self.plan.entries.is_empty() {
+            return;
+        }
+
+        self.plan.entries.clear();
+        cx.notify();
+    }
+
     fn clear_completed_plan_entries(&mut self, cx: &mut Context<Self>) {
         self.plan
             .entries
