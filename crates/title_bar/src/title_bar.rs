@@ -46,6 +46,7 @@ use update_version::UpdateVersion;
 use util::ResultExt;
 use workspace::{
     MultiWorkspace, ToggleWorktreeSecurity, Workspace, WorkspaceId, notifications::NotifyResultExt,
+    workspace_sidebar_is_open, workspace_sidebar_state_observer,
 };
 use zed_actions::OpenRemote;
 
@@ -159,7 +160,7 @@ pub struct TitleBar {
 
 impl Render for TitleBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_multi_workspace(window, cx);
+        self.sync_window_state(window, cx);
 
         let title_bar_settings = *TitleBarSettings::get_global(cx);
         let button_layout = title_bar_settings.button_layout;
@@ -340,6 +341,8 @@ impl TitleBar {
                 cx.notify();
             }));
         }
+        let sidebar_state_observer = workspace_sidebar_state_observer(cx);
+        subscriptions.push(cx.observe(&sidebar_state_observer, |_, _, cx| cx.notify()));
 
         let banner = cx.new(|cx| {
             OnboardingBanner::new(
@@ -356,30 +359,6 @@ impl TitleBar {
 
         let update_version = cx.new(|cx| UpdateVersion::new(cx));
         let platform_titlebar = cx.new(|cx| PlatformTitleBar::new(id, cx));
-
-        // Set up observer to sync sidebar state from MultiWorkspace to PlatformTitleBar.
-        {
-            let window_handle = window.window_handle();
-            cx.spawn(async move |this: WeakEntity<TitleBar>, cx| {
-                let Some(multi_workspace_handle) = window_handle.downcast::<MultiWorkspace>()
-                else {
-                    return;
-                };
-
-                let _ = cx.update(|cx| {
-                    let Ok(multi_workspace) = multi_workspace_handle.entity(cx) else {
-                        return;
-                    };
-
-                    if let Some(this) = this.upgrade() {
-                        this.update(cx, |this, _| {
-                            this.multi_workspace = Some(multi_workspace.downgrade());
-                        });
-                    }
-                });
-            })
-            .detach();
-        }
 
         let mut this = Self {
             platform_titlebar,
@@ -401,13 +380,22 @@ impl TitleBar {
         this
     }
 
-    /// Used to update the title bar state in case the workspace has
-    /// been moved to a new window through the threads sidebar.
-    fn sync_multi_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Keeps the tracked window state in sync so the title bar can react when
+    /// a workspace is moved into a different window from the threads sidebar.
+    fn sync_window_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_multi_workspace = self.sync_tracked_multi_workspace(window, cx).is_some();
+        self.sync_window_sidebar_state(window.window_handle().window_id(), has_multi_workspace, cx);
+    }
+
+    fn sync_tracked_multi_workspace(
+        &mut self,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Entity<MultiWorkspace>> {
         let current = window
             .root::<MultiWorkspace>()
             .flatten()
-            .map(|mw| mw.entity_id());
+            .map(|mw| (mw.entity_id(), mw));
 
         let tracked = self
             .multi_workspace
@@ -415,30 +403,29 @@ impl TitleBar {
             .and_then(|weak| weak.upgrade())
             .map(|mw| mw.entity_id());
 
-        if current == tracked {
-            return;
+        if current.as_ref().map(|(entity_id, _)| *entity_id) == tracked {
+            return current.map(|(_, multi_workspace)| multi_workspace);
         }
 
-        let Some(multi_workspace) = window.root::<MultiWorkspace>().flatten() else {
+        let Some((_, multi_workspace)) = current else {
             self.multi_workspace = None;
-            return;
+            return None;
         };
 
-        let is_open = multi_workspace.read(cx).sidebar_open();
+        self.multi_workspace = Some(multi_workspace.downgrade());
+        Some(multi_workspace)
+    }
+
+    fn sync_window_sidebar_state(
+        &mut self,
+        window_id: gpui::WindowId,
+        has_multi_workspace: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let is_open = has_multi_workspace && workspace_sidebar_is_open(window_id, cx);
         self.platform_titlebar.update(cx, |titlebar, cx| {
             titlebar.set_workspace_sidebar_open(is_open, cx);
         });
-
-        let platform_titlebar = self.platform_titlebar.clone();
-        let subscription = cx.observe(&multi_workspace, move |_this, mw, cx| {
-            let is_open = mw.read(cx).sidebar_open();
-            platform_titlebar.update(cx, |titlebar, cx| {
-                titlebar.set_workspace_sidebar_open(is_open, cx);
-            });
-        });
-
-        self.multi_workspace = Some(multi_workspace.downgrade());
-        self._subscriptions.push(subscription);
     }
 
     fn worktree_count(&self, cx: &App) -> usize {
@@ -1004,7 +991,7 @@ impl TitleBar {
         let current_organization = user_store_read.current_organization();
         let has_organization = current_organization.is_some();
         let business_organization = current_organization
-            .as_ref()
+            .clone()
             .filter(|organization| !organization.is_personal);
         let organizations: Vec<_> = user_store_read
             .organizations()

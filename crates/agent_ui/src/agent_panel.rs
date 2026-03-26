@@ -105,20 +105,11 @@ const RECENTLY_UPDATED_MENU_LIMIT: usize = 6;
 
 actions!(agent_panel, [SplitLeft, SplitRight, SplitUp, SplitDown]);
 
-#[derive(Default)]
-struct SidebarsByWindow(
-    collections::HashMap<gpui::WindowId, gpui::WeakEntity<crate::sidebar::Sidebar>>,
-);
-
-impl gpui::Global for SidebarsByWindow {}
-
 pub(crate) fn sidebar_is_open(window: &Window, cx: &App) -> bool {
     if !multi_workspace_enabled(cx) {
         return false;
     }
-    let window_id = window.window_handle().window_id();
-    cx.try_global::<SidebarsByWindow>()
-        .and_then(|sidebars| sidebars.0.get(&window_id)?.upgrade())
+    workspace::workspace_sidebar_for_window::<crate::sidebar::Sidebar>(window, cx)
         .is_some_and(|sidebar| sidebar.read(cx).is_open())
 }
 
@@ -126,31 +117,14 @@ fn find_or_create_sidebar_for_window(
     window: &mut Window,
     cx: &mut App,
 ) -> Option<Entity<crate::sidebar::Sidebar>> {
-    let window_id = window.window_handle().window_id();
     let multi_workspace = window.root::<MultiWorkspace>().flatten()?;
 
-    if !cx.has_global::<SidebarsByWindow>() {
-        cx.set_global(SidebarsByWindow::default());
-    }
-
-    cx.global_mut::<SidebarsByWindow>()
-        .0
-        .retain(|_, weak| weak.upgrade().is_some());
-
-    let existing = cx
-        .global::<SidebarsByWindow>()
-        .0
-        .get(&window_id)
-        .and_then(|weak| weak.upgrade());
-
-    if let Some(sidebar) = existing {
+    if let Some(sidebar) = workspace::workspace_sidebar_for_window(window, cx) {
         return Some(sidebar);
     }
 
     let sidebar = cx.new(|cx| crate::sidebar::Sidebar::new(multi_workspace, window, cx));
-    cx.global_mut::<SidebarsByWindow>()
-        .0
-        .insert(window_id, sidebar.downgrade());
+    workspace::register_workspace_sidebar_for_window(window, &sidebar, cx);
     Some(sidebar)
 }
 

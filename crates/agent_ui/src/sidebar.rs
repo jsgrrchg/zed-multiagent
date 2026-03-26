@@ -19,6 +19,7 @@ use menu::{
     Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
 };
 use project::Event as ProjectEvent;
+use project::git_store::linked_worktree_short_name;
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -239,6 +240,7 @@ fn workspace_label_from_path_list(path_list: &PathList) -> SharedString {
 
 pub struct Sidebar {
     multi_workspace: WeakEntity<MultiWorkspace>,
+    window_id: WindowHandle<MultiWorkspace>,
     persistence_key: Option<u64>,
     is_open: bool,
     width: Pixels,
@@ -265,6 +267,10 @@ impl Sidebar {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let window_id = window
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .expect("sidebar must be created inside a multi-workspace window");
         let focus_handle = cx.focus_handle();
         cx.on_focus_in(&focus_handle, window, Self::focus_in)
             .detach();
@@ -342,9 +348,15 @@ impl Sidebar {
         let is_open = persistence_key
             .map(read_sidebar_open_state)
             .unwrap_or(false);
+        workspace::set_workspace_sidebar_open(window_id.window_id(), is_open, cx);
+        let release_subscription = cx.on_release(|this: &mut Self, cx| {
+            workspace::clear_workspace_sidebar(this.window_id.window_id(), cx);
+            workspace::clear_workspace_sidebar_state(this.window_id.window_id(), cx);
+        });
 
         Self {
             multi_workspace: multi_workspace.downgrade(),
+            window_id,
             persistence_key,
             is_open,
             width: DEFAULT_WIDTH,
@@ -359,7 +371,7 @@ impl Sidebar {
             expanded_groups: HashMap::new(),
             view: SidebarView::default(),
             archive_view: None,
-            _subscriptions: Vec::new(),
+            _subscriptions: vec![release_subscription],
         }
     }
 
@@ -2345,6 +2357,7 @@ impl Sidebar {
             return;
         }
         self.is_open = open;
+        workspace::set_workspace_sidebar_open(self.window_id.window_id(), self.is_open, cx);
         cx.notify();
         if let Some(key) = self.persistence_key {
             let is_open = self.is_open;

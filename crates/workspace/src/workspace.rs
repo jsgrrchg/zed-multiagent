@@ -23,6 +23,7 @@ mod toast_layer;
 mod toolbar;
 pub mod welcome;
 mod workspace_settings;
+pub mod workspace_sidebar_state;
 
 pub use crate::notifications::NotificationFrame;
 pub use dock::{Panel, PanelButtonContextMenuAction};
@@ -33,6 +34,14 @@ pub use multi_workspace::{
 };
 pub use path_list::{PathList, SerializedPathList};
 pub use toast_layer::{ToastAction, ToastLayer, ToastView};
+pub use workspace_sidebar_state::{
+    WorkspaceSidebarState, WorkspaceSidebarStateObserver, clear_workspace_sidebar,
+    clear_workspace_sidebar_state, register_workspace_sidebar,
+    register_workspace_sidebar_for_window, set_workspace_sidebar_open, set_workspace_sidebar_state,
+    workspace_sidebar, workspace_sidebar_for_window, workspace_sidebar_is_open,
+    workspace_sidebar_is_open_for_window, workspace_sidebar_state,
+    workspace_sidebar_state_for_window, workspace_sidebar_state_observer,
+};
 
 use anyhow::{Context as _, Result, anyhow};
 use client::{
