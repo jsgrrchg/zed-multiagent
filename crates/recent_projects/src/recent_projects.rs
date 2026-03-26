@@ -1264,9 +1264,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                         };
                         Button::new("open_local_folder", "Open Local Project")
                             .key_binding(KeyBinding::for_action_in(&open_action, &focus_handle, cx))
-                            .on_click(move |_, window, cx| {
+                            .on_click(cx.listener(move |_, _, window, cx| {
+                                cx.emit(DismissEvent);
                                 window.dispatch_action(open_action.boxed_clone(), cx)
-                            })
+                            }))
                     })
                     .child(
                         Button::new("open_remote_folder", "Open Remote Project")
