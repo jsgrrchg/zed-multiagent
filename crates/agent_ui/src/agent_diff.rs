@@ -3586,7 +3586,7 @@ mod tests {
         let thread_a = cx.new(|cx| {
             AcpThread::new(
                 None,
-                "Thread A",
+                Some("Thread A".into()),
                 Some(path!("/test").into()),
                 Rc::new(acp_thread::StubAgentConnection::new()),
                 project.clone(),
@@ -3599,7 +3599,7 @@ mod tests {
         let thread_b = cx.new(|cx| {
             AcpThread::new(
                 None,
-                "Thread B",
+                Some("Thread B".into()),
                 Some(path!("/test").into()),
                 Rc::new(acp_thread::StubAgentConnection::new()),
                 project.clone(),
