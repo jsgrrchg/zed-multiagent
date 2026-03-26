@@ -5,7 +5,7 @@ use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
 use collections::HashMap;
 use futures::{FutureExt, future::Shared};
-use gpui::{AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
+use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use project::{AgentServerStore, AgentServersUpdated, Project};
 use watch::Receiver;
 
@@ -50,6 +50,14 @@ impl AgentConnectionEntry {
             _ => None,
         }
     }
+
+    pub fn status(&self) -> AgentConnectionStatus {
+        match self {
+            AgentConnectionEntry::Connecting { .. } => AgentConnectionStatus::Connecting,
+            AgentConnectionEntry::Connected(_) => AgentConnectionStatus::Connected,
+            AgentConnectionEntry::Error { .. } => AgentConnectionStatus::Disconnected,
+        }
+    }
 }
 
 pub enum AgentConnectionEntryEvent {
@@ -57,6 +65,13 @@ pub enum AgentConnectionEntryEvent {
 }
 
 impl EventEmitter<AgentConnectionEntryEvent> for AgentConnectionEntry {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentConnectionStatus {
+    Disconnected,
+    Connecting,
+    Connected,
+}
 
 pub struct AgentConnectionStore {
     project: Entity<Project>,
@@ -79,6 +94,29 @@ impl AgentConnectionStore {
         self.entries.get(key)
     }
 
+    pub fn connection_status(&self, key: &Agent, cx: &App) -> AgentConnectionStatus {
+        self.entries
+            .get(key)
+            .map(|entry| entry.read(cx).status())
+            .unwrap_or(AgentConnectionStatus::Disconnected)
+    }
+
+    pub fn restart_connection(
+        &mut self,
+        key: Agent,
+        server: Rc<dyn AgentServer>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentConnectionEntry> {
+        if let Some(entry) = self.entries.get(&key)
+            && matches!(entry.read(cx), AgentConnectionEntry::Connecting { .. })
+        {
+            return entry.clone();
+        }
+
+        self.entries.remove(&key);
+        self.request_connection(key, server, cx)
+    }
+
     pub fn invalidate_connection(&mut self, key: &Agent, cx: &mut Context<Self>) -> bool {
         self.invalidate_connection_if(key, |_| true, cx)
     }
@@ -98,6 +136,7 @@ impl AgentConnectionStore {
             });
 
             self.entries.insert(key.clone(), entry.clone());
+            cx.notify();
 
             cx.spawn({
                 let key = key.clone();
@@ -110,6 +149,7 @@ impl AgentConnectionStore {
                                 cx.notify();
                             }
                         });
+                        this.update(cx, |_this, cx| cx.notify()).ok();
                     }
                     Err(error) => {
                         entry.update(cx, |entry, cx| {

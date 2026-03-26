@@ -4,9 +4,10 @@ mod configure_context_server_tools_modal;
 mod manage_profiles_modal;
 mod tool_picker;
 
-use std::{ops::Range, sync::Arc};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use agent::ContextServerRegistry;
+use agent_servers::CustomAgentServer;
 use anyhow::Result;
 use cloud_api_types::Plan;
 use collections::HashMap;
@@ -16,8 +17,9 @@ use extension::ExtensionManifest;
 use extension_host::ExtensionStore;
 use fs::Fs;
 use gpui::{
-    Action, AnyView, App, AsyncWindowContext, Corner, Entity, EventEmitter, FocusHandle, Focusable,
-    ScrollHandle, Subscription, Task, WeakEntity,
+    Action, Animation, AnimationExt, AnyView, App, AsyncWindowContext, Corner, Entity,
+    EventEmitter, FocusHandle, Focusable, ScrollHandle, Subscription, Task, WeakEntity,
+    pulsating_between,
 };
 use itertools::Itertools;
 use language::LanguageRegistry;
@@ -45,14 +47,17 @@ pub(crate) use configure_context_server_modal::ConfigureContextServerModal;
 pub(crate) use configure_context_server_tools_modal::ConfigureContextServerToolsModal;
 pub(crate) use manage_profiles_modal::ManageProfilesModal;
 
+use crate::Agent;
 use crate::agent_configuration::add_llm_provider_modal::{
     AddLlmProviderModal, LlmCompatibleProvider,
 };
+use crate::agent_connection_store::{AgentConnectionStatus, AgentConnectionStore};
 
 pub struct AgentConfiguration {
     fs: Arc<dyn Fs>,
     language_registry: Arc<LanguageRegistry>,
     agent_server_store: Entity<AgentServerStore>,
+    agent_connection_store: Entity<AgentConnectionStore>,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
     configuration_views_by_provider: HashMap<LanguageModelProviderId, AnyView>,
@@ -60,6 +65,7 @@ pub struct AgentConfiguration {
     expanded_provider_configurations: HashMap<LanguageModelProviderId, bool>,
     context_server_registry: Entity<ContextServerRegistry>,
     _registry_subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
     scroll_handle: ScrollHandle,
     _check_for_gemini: Task<()>,
 }
@@ -68,6 +74,7 @@ impl AgentConfiguration {
     pub fn new(
         fs: Arc<dyn Fs>,
         agent_server_store: Entity<AgentServerStore>,
+        agent_connection_store: Entity<AgentConnectionStore>,
         context_server_store: Entity<ContextServerStore>,
         context_server_registry: Entity<ContextServerRegistry>,
         language_registry: Arc<LanguageRegistry>,
@@ -94,8 +101,11 @@ impl AgentConfiguration {
             },
         );
 
-        cx.subscribe(&context_server_store, |_, _, _, cx| cx.notify())
-            .detach();
+        let subscriptions = vec![
+            cx.subscribe(&agent_server_store, |_, _, _, cx| cx.notify()),
+            cx.observe(&agent_connection_store, |_, _, cx| cx.notify()),
+            cx.subscribe(&context_server_store, |_, _, _, cx| cx.notify()),
+        ];
 
         let mut this = Self {
             fs,
@@ -104,10 +114,12 @@ impl AgentConfiguration {
             focus_handle,
             configuration_views_by_provider: HashMap::default(),
             agent_server_store,
+            agent_connection_store,
             context_server_store,
             expanded_provider_configurations: HashMap::default(),
             context_server_registry,
             _registry_subscription: registry_subscription,
+            _subscriptions: subscriptions,
             scroll_handle: ScrollHandle::new(),
             _check_for_gemini: Task::ready(()),
         };
@@ -158,6 +170,54 @@ impl EventEmitter<AssistantConfigurationEvent> for AgentConfiguration {}
 enum AgentIcon {
     Name(IconName),
     Path(SharedString),
+}
+
+impl AgentConfiguration {
+    fn connection_status_label(status: AgentConnectionStatus) -> &'static str {
+        match status {
+            AgentConnectionStatus::Disconnected => "Disconnected",
+            AgentConnectionStatus::Connecting => "Connecting",
+            AgentConnectionStatus::Connected => "Connected",
+        }
+    }
+
+    fn render_connection_status(
+        &self,
+        id: &SharedString,
+        status: AgentConnectionStatus,
+        _cx: &App,
+    ) -> impl IntoElement {
+        let icon = match status {
+            AgentConnectionStatus::Disconnected => Icon::new(IconName::XCircle)
+                .color(Color::Error)
+                .size(IconSize::Small)
+                .into_any_element(),
+            AgentConnectionStatus::Connecting => div()
+                .child(
+                    Icon::new(IconName::ArrowCircle)
+                        .color(Color::Muted)
+                        .size(IconSize::Small),
+                )
+                .with_animation(
+                    format!("agent-connecting-{}", id),
+                    Animation::new(Duration::from_secs(2))
+                        .repeat()
+                        .with_easing(pulsating_between(0.35, 1.0)),
+                    |element, delta| element.opacity(delta),
+                )
+                .into_any_element(),
+            AgentConnectionStatus::Connected => Icon::new(IconName::Check)
+                .color(Color::Success)
+                .size(IconSize::Small)
+                .into_any_element(),
+        };
+
+        h_flex().gap_1().child(icon).child(
+            Label::new(Self::connection_status_label(status))
+                .color(Color::Muted)
+                .size(LabelSize::Small),
+        )
+    }
 }
 
 impl AgentConfiguration {
@@ -1104,7 +1164,38 @@ impl AgentConfiguration {
         };
 
         let agent_server_name = ExternalAgentServerName(id.clone());
+        let agent = Agent::Custom { name: id.clone() };
+        let connection_status = self
+            .agent_connection_store
+            .read(cx)
+            .connection_status(&agent, cx);
+        let restart_agent_id = id.clone();
+        let restart_button = IconButton::new(
+            SharedString::from(format!("restart-{}", id)),
+            IconName::RotateCw,
+        )
+        .icon_color(Color::Muted)
+        .icon_size(IconSize::Small)
+        .tooltip(Tooltip::text(match connection_status {
+            AgentConnectionStatus::Connected => "Restart Agent Connection",
+            AgentConnectionStatus::Connecting => "Agent is already connecting",
+            AgentConnectionStatus::Disconnected => "Reconnect Agent",
+        }))
+        .disabled(matches!(
+            connection_status,
+            AgentConnectionStatus::Connecting
+        ))
+        .on_click(cx.listener(move |this, _, _window, cx| {
+            let agent = Agent::Custom {
+                name: restart_agent_id.clone(),
+            };
+            let server = Rc::new(CustomAgentServer::new(restart_agent_id.clone()));
+            this.agent_connection_store.update(cx, |store, cx| {
+                store.restart_connection(agent, server, cx);
+            });
+        }));
 
+        let uninstall_agent_server_name = agent_server_name.clone();
         let uninstall_button = match source {
             ExternalAgentSource::Extension => Some(
                 IconButton::new(
@@ -1115,7 +1206,7 @@ impl AgentConfiguration {
                 .icon_size(IconSize::Small)
                 .tooltip(Tooltip::text("Uninstall Agent Extension"))
                 .on_click(cx.listener(move |this, _, _window, cx| {
-                    let agent_name = agent_server_name.clone();
+                    let agent_name = uninstall_agent_server_name.clone();
 
                     if let Some(ext_id) = this.agent_server_store.update(cx, |store, _cx| {
                         store.get_extension_id_for_agent(&agent_name)
@@ -1128,6 +1219,7 @@ impl AgentConfiguration {
             ),
             ExternalAgentSource::Registry => {
                 let fs = self.fs.clone();
+                let uninstall_agent_server_name = agent_server_name.clone();
                 Some(
                     IconButton::new(
                         SharedString::from(format!("uninstall-{}", id)),
@@ -1137,7 +1229,7 @@ impl AgentConfiguration {
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text("Remove Registry Agent"))
                     .on_click(cx.listener(move |_, _, _window, cx| {
-                        let agent_name = agent_server_name.clone();
+                        let agent_name = uninstall_agent_server_name.clone();
                         update_settings_file(fs.clone(), cx, move |settings, _| {
                             let Some(agent_servers) = settings.agent_servers.as_mut() else {
                                 return;
@@ -1156,6 +1248,7 @@ impl AgentConfiguration {
             }
             ExternalAgentSource::Custom => {
                 let fs = self.fs.clone();
+                let uninstall_agent_server_name = agent_server_name.clone();
                 Some(
                     IconButton::new(
                         SharedString::from(format!("uninstall-{}", id)),
@@ -1165,7 +1258,7 @@ impl AgentConfiguration {
                     .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text("Remove Custom Agent"))
                     .on_click(cx.listener(move |_, _, _window, cx| {
-                        let agent_name = agent_server_name.clone();
+                        let agent_name = uninstall_agent_server_name.clone();
                         update_settings_file(fs.clone(), cx, move |settings, _| {
                             let Some(agent_servers) = settings.agent_servers.as_mut() else {
                                 return;
@@ -1201,12 +1294,13 @@ impl AgentConfiguration {
                                 .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted)),
                         )
                     })
-                    .child(
-                        Icon::new(IconName::Check)
-                            .color(Color::Success)
-                            .size(IconSize::Small),
-                    ),
+                    .child(self.render_connection_status(
+                        &agent_server_name.0,
+                        connection_status,
+                        cx,
+                    )),
             )
+            .child(restart_button)
             .when_some(uninstall_button, |this, uninstall_button| {
                 this.child(uninstall_button)
             })
