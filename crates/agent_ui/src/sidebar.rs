@@ -1074,6 +1074,7 @@ impl Sidebar {
                 .color(Color::Muted)
                 .into_any_element()
         };
+        let is_remote = workspace.read(cx).project().read(cx).is_via_remote_server();
 
         ListItem::new(id)
             .group_name(group_name)
@@ -1093,6 +1094,18 @@ impl Sidebar {
                             .color(Color::Custom(cx.theme().colors().icon_muted.opacity(0.6))),
                     )
                     .child(label)
+                    .when(is_remote, |this| {
+                        this.child(
+                            div()
+                                .id(format!("{id_prefix}remote-project-{ix}"))
+                                .child(
+                                    Icon::new(IconName::Server)
+                                        .size(IconSize::XSmall)
+                                        .color(Color::Muted),
+                                )
+                                .tooltip(Tooltip::text("Remote Project")),
+                        )
+                    })
                     .when(is_collapsed && has_running_threads, |this| {
                         this.child(
                             Icon::new(IconName::LoadCircle)

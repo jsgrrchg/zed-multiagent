@@ -158,6 +158,7 @@ pub enum AgentThreadEntry {
     UserMessage(UserMessage),
     AssistantMessage(AssistantMessage),
     ToolCall(ToolCall),
+    CompletedPlan(Vec<PlanEntry>),
 }
 
 impl AgentThreadEntry {
@@ -166,6 +167,7 @@ impl AgentThreadEntry {
             Self::UserMessage(message) => message.indented,
             Self::AssistantMessage(message) => message.indented,
             Self::ToolCall(_) => false,
+            Self::CompletedPlan(_) => false,
         }
     }
 
@@ -174,6 +176,14 @@ impl AgentThreadEntry {
             Self::UserMessage(message) => message.to_markdown(cx),
             Self::AssistantMessage(message) => message.to_markdown(cx),
             Self::ToolCall(tool_call) => tool_call.to_markdown(cx),
+            Self::CompletedPlan(entries) => {
+                let mut markdown = String::from("## Plan\n\n");
+                for entry in entries {
+                    let source = entry.content.read(cx).source().to_string();
+                    markdown.push_str(&format!("- [x] {source}\n"));
+                }
+                markdown
+            }
         }
     }
 
@@ -1318,7 +1328,9 @@ impl AcpThread {
                     status: ToolCallStatus::WaitingForConfirmation { .. },
                     ..
                 }) => return true,
-                AgentThreadEntry::ToolCall(_) | AgentThreadEntry::AssistantMessage(_) => {}
+                AgentThreadEntry::ToolCall(_)
+                | AgentThreadEntry::AssistantMessage(_)
+                | AgentThreadEntry::CompletedPlan(_) => {}
             }
         }
         false
@@ -1340,7 +1352,9 @@ impl AcpThread {
                 ) if call.diffs().next().is_some() => {
                     return true;
                 }
-                AgentThreadEntry::ToolCall(_) | AgentThreadEntry::AssistantMessage(_) => {}
+                AgentThreadEntry::ToolCall(_)
+                | AgentThreadEntry::AssistantMessage(_)
+                | AgentThreadEntry::CompletedPlan(_) => {}
             }
         }
 
@@ -1357,7 +1371,9 @@ impl AcpThread {
                 }) => {
                     return true;
                 }
-                AgentThreadEntry::ToolCall(_) | AgentThreadEntry::AssistantMessage(_) => {}
+                AgentThreadEntry::ToolCall(_)
+                | AgentThreadEntry::AssistantMessage(_)
+                | AgentThreadEntry::CompletedPlan(_) => {}
             }
         }
 
@@ -1368,7 +1384,9 @@ impl AcpThread {
         for entry in self.entries.iter().rev() {
             match entry {
                 AgentThreadEntry::UserMessage(..) => return false,
-                AgentThreadEntry::AssistantMessage(..) => continue,
+                AgentThreadEntry::AssistantMessage(..) | AgentThreadEntry::CompletedPlan(..) => {
+                    continue;
+                }
                 AgentThreadEntry::ToolCall(..) => return true,
             }
         }
@@ -2090,6 +2108,13 @@ impl AcpThread {
         cx.notify();
     }
 
+    pub fn snapshot_completed_plan(&mut self, cx: &mut Context<Self>) {
+        if !self.plan.is_empty() && self.plan.stats().pending == 0 {
+            let completed_entries = std::mem::take(&mut self.plan.entries);
+            self.push_entry(AgentThreadEntry::CompletedPlan(completed_entries), cx);
+        }
+    }
+
     pub fn clear_plan(&mut self, cx: &mut Context<Self>) {
         if self.plan.entries.is_empty() {
             return;
@@ -2271,6 +2296,10 @@ impl AcpThread {
                         let canceled = matches!(r.stop_reason, acp::StopReason::Cancelled);
                         if canceled {
                             this.mark_pending_tools_as_canceled();
+                        }
+
+                        if !canceled {
+                            this.snapshot_completed_plan(cx);
                         }
 
                         // Handle refusal - distinguish between user prompt and tool call refusals
@@ -2998,6 +3027,99 @@ mod tests {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_snapshot_completed_plan_moves_plan_into_entries(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.update_plan(
+                    acp::Plan::new(vec![
+                        acp::PlanEntry::new(
+                            "Inspect the code",
+                            acp::PlanEntryPriority::High,
+                            acp::PlanEntryStatus::Completed,
+                        ),
+                        acp::PlanEntry::new(
+                            "Implement the tool",
+                            acp::PlanEntryPriority::Medium,
+                            acp::PlanEntryStatus::Completed,
+                        ),
+                    ]),
+                    cx,
+                );
+                thread.snapshot_completed_plan(cx);
+            });
+        });
+
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.plan().is_empty(), "completed plan should be cleared");
+            assert_eq!(thread.entries().len(), 1);
+
+            let AgentThreadEntry::CompletedPlan(entries) = &thread.entries()[0] else {
+                panic!("expected completed plan entry, got {:?}", thread.entries());
+            };
+
+            assert_eq!(entries.len(), 2);
+            assert_eq!(
+                thread.to_markdown(cx),
+                indoc! {"
+                    ## Plan
+
+                    - [x] Inspect the code
+                    - [x] Implement the tool
+                "}
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_snapshot_completed_plan_ignores_incomplete_plan(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread.update_plan(
+                    acp::Plan::new(vec![
+                        acp::PlanEntry::new(
+                            "Inspect the code",
+                            acp::PlanEntryPriority::High,
+                            acp::PlanEntryStatus::Completed,
+                        ),
+                        acp::PlanEntry::new(
+                            "Run tests",
+                            acp::PlanEntryPriority::Low,
+                            acp::PlanEntryStatus::Pending,
+                        ),
+                    ]),
+                    cx,
+                );
+                thread.snapshot_completed_plan(cx);
+            });
+        });
+
+        thread.read_with(cx, |thread, _cx| {
+            assert_eq!(thread.plan().entries.len(), 2);
+            assert!(thread.entries().is_empty());
         });
     }
 
