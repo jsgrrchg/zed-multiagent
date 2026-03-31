@@ -89,7 +89,7 @@ impl MultiWorkspace {
             }
         });
         let quit_subscription = cx.on_app_quit(Self::app_will_quit);
-        Self::subscribe_to_workspace(&workspace, cx);
+        Self::subscribe_to_workspace(&workspace, window, cx);
         Self {
             window_id: window.window_handle().window_id(),
             database_id: None,
@@ -128,10 +128,14 @@ impl MultiWorkspace {
         .detach_and_log_err(cx);
     }
 
-    fn subscribe_to_workspace(workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
-        cx.subscribe(workspace, |this, workspace, event, cx| {
+    fn subscribe_to_workspace(
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.subscribe_in(workspace, window, |this, workspace, event, window, cx| {
             if let WorkspaceEvent::Activate = event {
-                this.activate(workspace, cx);
+                this.activate(workspace.clone(), window, cx);
             }
         })
         .detach();
@@ -149,44 +153,47 @@ impl MultiWorkspace {
         self.active_workspace_index
     }
 
-    pub fn activate(&mut self, workspace: Entity<Workspace>, cx: &mut Context<Self>) {
+    fn set_single_workspace(&mut self, workspace: Entity<Workspace>, cx: &mut Context<Self>) {
+        self.workspaces[0] = workspace;
+        self.active_workspace_index = 0;
+        cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
+        cx.notify();
+    }
+
+    pub fn activate(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !multi_workspace_enabled(cx) {
-            self.workspaces[0] = workspace;
-            self.active_workspace_index = 0;
-            cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
-            cx.notify();
+            self.set_single_workspace(workspace, cx);
             return;
         }
 
-        let old_index = self.active_workspace_index;
-        let new_index = self.set_active_workspace(workspace, cx);
-        if old_index != new_index {
-            self.serialize(cx);
-        }
-    }
-
-    fn set_active_workspace(
-        &mut self,
-        workspace: Entity<Workspace>,
-        cx: &mut Context<Self>,
-    ) -> usize {
-        let index = self.add_workspace(workspace, cx);
+        let index = self.add_workspace(workspace, window, cx);
         let changed = self.active_workspace_index != index;
         self.active_workspace_index = index;
         if changed {
+            self.serialize(cx);
             cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
         }
+        self.focus_active_workspace(window, cx);
         cx.notify();
-        index
     }
 
     /// Adds a workspace to this window without changing which workspace is active.
     /// Returns the index of the workspace (existing or newly inserted).
-    pub fn add_workspace(&mut self, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> usize {
+    pub fn add_workspace(
+        &mut self,
+        workspace: Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         if let Some(index) = self.workspaces.iter().position(|w| *w == workspace) {
             index
         } else {
-            Self::subscribe_to_workspace(&workspace, cx);
+            Self::subscribe_to_workspace(&workspace, window, cx);
             self.workspaces.push(workspace.clone());
             cx.emit(MultiWorkspaceEvent::WorkspaceAdded(workspace));
             cx.notify();
@@ -207,14 +214,8 @@ impl MultiWorkspace {
             index < self.workspaces.len(),
             "workspace index out of bounds"
         );
-        let changed = self.active_workspace_index != index;
-        self.active_workspace_index = index;
-        self.serialize(cx);
-        self.focus_active_workspace(window, cx);
-        if changed {
-            cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
-        }
-        cx.notify();
+        let workspace = self.workspaces[index].clone();
+        self.activate(workspace, window, cx);
     }
 
     pub fn activate_next_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -395,7 +396,7 @@ impl MultiWorkspace {
         cx: &mut Context<Self>,
     ) -> Entity<Workspace> {
         let workspace = cx.new(|cx| Workspace::test_new(project, window, cx));
-        self.activate(workspace.clone(), cx);
+        self.activate(workspace.clone(), window, cx);
         workspace
     }
 
@@ -415,8 +416,7 @@ impl MultiWorkspace {
             cx,
         );
         let new_workspace = cx.new(|cx| Workspace::new(None, project, app_state, window, cx));
-        self.set_active_workspace(new_workspace.clone(), cx);
-        self.focus_active_workspace(window, cx);
+        self.activate(new_workspace.clone(), window, cx);
 
         let weak_workspace = new_workspace.downgrade();
         self._create_task = Some(cx.spawn_in(window, async move |this, cx| {

@@ -85,6 +85,7 @@ prompt_store.workspace = true
 proto.workspace = true
 rand.workspace = true
 release_channel.workspace = true
+remote.workspace = true
 rope.workspace = true
 rules_library.workspace = true
 schemars.workspace = true

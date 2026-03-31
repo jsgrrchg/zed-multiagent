@@ -434,6 +434,11 @@ impl SettingsStore {
         &self.default_settings
     }
 
+    /// Get the merged settings content after applying all settings sources.
+    pub fn merged_settings(&self) -> &SettingsContent {
+        self.merged_settings.as_ref()
+    }
+
     /// Get the configured settings profile names.
     pub fn configured_settings_profiles(&self) -> impl Iterator<Item = &str> {
         self.user_settings

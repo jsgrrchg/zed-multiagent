@@ -5,15 +5,17 @@ use std::sync::{Arc, LazyLock};
 
 use agent_client_protocol::ModelId;
 use collections::{HashSet, IndexMap};
+use fs::Fs;
 use gpui::{App, Pixels, px};
 use language_model::LanguageModel;
 use project::DisableAiSettings;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{
-    DefaultAgentView, DockPosition, FocusComposerFallback, FocusComposerRouting,
+    DefaultAgentView, DockPosition, DockSide, FocusComposerFallback, FocusComposerRouting,
     LanguageModelParameters, LanguageModelSelection, NewThreadLocation, NotifyWhenAgentWaiting,
-    RegisterSetting, Settings, ThinkingBlockDisplay, ToolPermissionMode,
+    RegisterSetting, Settings, SettingsContent, SettingsStore, ThinkingBlockDisplay,
+    ToolPermissionMode, update_settings_file,
 };
 
 pub use crate::agent_profile::*;
@@ -21,6 +23,110 @@ pub use crate::agent_profile::*;
 pub const SUMMARIZE_THREAD_PROMPT: &str = include_str!("prompts/summarize_thread_prompt.txt");
 pub const SUMMARIZE_THREAD_DETAILED_PROMPT: &str =
     include_str!("prompts/summarize_thread_detailed_prompt.txt");
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PanelLayout {
+    pub(crate) agent_dock: Option<DockPosition>,
+    pub(crate) project_panel_dock: Option<DockSide>,
+    pub(crate) outline_panel_dock: Option<DockSide>,
+    pub(crate) collaboration_panel_dock: Option<DockPosition>,
+    pub(crate) git_panel_dock: Option<DockPosition>,
+    pub(crate) notification_panel_button: Option<bool>,
+}
+
+impl PanelLayout {
+    const AGENT: Self = Self {
+        agent_dock: Some(DockPosition::Left),
+        project_panel_dock: Some(DockSide::Right),
+        outline_panel_dock: Some(DockSide::Right),
+        collaboration_panel_dock: Some(DockPosition::Right),
+        git_panel_dock: Some(DockPosition::Right),
+        notification_panel_button: Some(false),
+    };
+
+    const EDITOR: Self = Self {
+        agent_dock: Some(DockPosition::Right),
+        project_panel_dock: Some(DockSide::Left),
+        outline_panel_dock: Some(DockSide::Left),
+        collaboration_panel_dock: Some(DockPosition::Left),
+        git_panel_dock: Some(DockPosition::Left),
+        notification_panel_button: Some(true),
+    };
+
+    pub fn is_agent_layout(&self) -> bool {
+        *self == Self::AGENT
+    }
+
+    pub fn is_editor_layout(&self) -> bool {
+        *self == Self::EDITOR
+    }
+
+    fn read_from(content: &SettingsContent) -> Self {
+        Self {
+            agent_dock: content.agent.as_ref().and_then(|agent| agent.dock),
+            project_panel_dock: content.project_panel.as_ref().and_then(|panel| panel.dock),
+            outline_panel_dock: content.outline_panel.as_ref().and_then(|panel| panel.dock),
+            collaboration_panel_dock: content
+                .collaboration_panel
+                .as_ref()
+                .and_then(|panel| panel.dock),
+            git_panel_dock: content.git_panel.as_ref().and_then(|panel| panel.dock),
+            notification_panel_button: content
+                .notification_panel
+                .as_ref()
+                .and_then(|panel| panel.button),
+        }
+    }
+
+    fn write_to(&self, settings: &mut SettingsContent) {
+        settings.agent.get_or_insert_default().dock = self.agent_dock;
+        settings.project_panel.get_or_insert_default().dock = self.project_panel_dock;
+        settings.outline_panel.get_or_insert_default().dock = self.outline_panel_dock;
+        settings.collaboration_panel.get_or_insert_default().dock = self.collaboration_panel_dock;
+        settings.git_panel.get_or_insert_default().dock = self.git_panel_dock;
+        settings.notification_panel.get_or_insert_default().button = self.notification_panel_button;
+    }
+
+    fn write_diff_to(&self, current_merged: &PanelLayout, settings: &mut SettingsContent) {
+        if self.agent_dock != current_merged.agent_dock {
+            settings.agent.get_or_insert_default().dock = self.agent_dock;
+        }
+        if self.project_panel_dock != current_merged.project_panel_dock {
+            settings.project_panel.get_or_insert_default().dock = self.project_panel_dock;
+        }
+        if self.outline_panel_dock != current_merged.outline_panel_dock {
+            settings.outline_panel.get_or_insert_default().dock = self.outline_panel_dock;
+        }
+        if self.collaboration_panel_dock != current_merged.collaboration_panel_dock {
+            settings.collaboration_panel.get_or_insert_default().dock =
+                self.collaboration_panel_dock;
+        }
+        if self.git_panel_dock != current_merged.git_panel_dock {
+            settings.git_panel.get_or_insert_default().dock = self.git_panel_dock;
+        }
+        if self.notification_panel_button != current_merged.notification_panel_button {
+            settings.notification_panel.get_or_insert_default().button =
+                self.notification_panel_button;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowLayout {
+    Editor(Option<PanelLayout>),
+    Agent(Option<PanelLayout>),
+    Custom(PanelLayout),
+}
+
+impl WindowLayout {
+    pub fn agent() -> Self {
+        Self::Agent(None)
+    }
+
+    pub fn editor() -> Self {
+        Self::Editor(None)
+    }
+}
 
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct AgentSettings {
@@ -90,6 +196,49 @@ impl AgentSettings {
             .iter()
             .map(|sel| ModelId::new(format!("{}/{}", sel.provider.0, sel.model)))
             .collect()
+    }
+
+    pub fn get_layout(cx: &App) -> WindowLayout {
+        let store = cx.global::<SettingsStore>();
+        let merged_layout = PanelLayout::read_from(store.merged_settings());
+        let user_layout = store
+            .raw_user_settings()
+            .map(|settings| PanelLayout::read_from(settings.content.as_ref()))
+            .unwrap_or_default();
+
+        if merged_layout.is_agent_layout() {
+            return WindowLayout::Agent(Some(user_layout));
+        }
+
+        if merged_layout.is_editor_layout() {
+            return WindowLayout::Editor(Some(user_layout));
+        }
+
+        WindowLayout::Custom(user_layout)
+    }
+
+    pub fn set_layout(layout: WindowLayout, fs: Arc<dyn Fs>, cx: &App) {
+        let merged_layout = PanelLayout::read_from(cx.global::<SettingsStore>().merged_settings());
+
+        match layout {
+            WindowLayout::Agent(None) => {
+                update_settings_file(fs, cx, move |settings, _cx| {
+                    PanelLayout::AGENT.write_diff_to(&merged_layout, settings);
+                });
+            }
+            WindowLayout::Editor(None) => {
+                update_settings_file(fs, cx, move |settings, _cx| {
+                    PanelLayout::EDITOR.write_diff_to(&merged_layout, settings);
+                });
+            }
+            WindowLayout::Agent(Some(layout))
+            | WindowLayout::Editor(Some(layout))
+            | WindowLayout::Custom(layout) => {
+                update_settings_file(fs, cx, move |settings, _cx| {
+                    layout.write_to(settings);
+                });
+            }
+        }
     }
 }
 
@@ -548,7 +697,11 @@ fn compile_regex_rules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs::FakeFs;
+    use gpui::{TestAppContext, UpdateGlobal as _};
+    use paths::settings_file;
     use serde_json::json;
+    use settings::SettingsStore;
     use settings::ToolPermissionMode;
     use settings::ToolPermissionsContent;
 
@@ -1023,5 +1176,101 @@ mod tests {
         let content: ToolPermissionsContent = serde_json::from_value(json_deny).unwrap();
         let permissions = compile_tool_permissions(Some(content));
         assert_eq!(permissions.default, ToolPermissionMode::Deny);
+    }
+
+    #[gpui::test]
+    async fn test_get_layout_classifies_editor_agent_and_custom(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            project::DisableAiSettings::register(cx);
+            AgentSettings::register(cx);
+        });
+
+        cx.update(|cx| {
+            let layout = AgentSettings::get_layout(cx);
+            let WindowLayout::Editor(Some(user_layout)) = layout else {
+                panic!("expected editor layout");
+            };
+            assert_eq!(user_layout, PanelLayout::default());
+        });
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                let mut defaults = store.raw_default_settings().clone();
+                defaults.agent.get_or_insert_default().dock = Some(DockPosition::Left);
+                defaults.project_panel.get_or_insert_default().dock = Some(DockSide::Right);
+                defaults.outline_panel.get_or_insert_default().dock = Some(DockSide::Right);
+                defaults.collaboration_panel.get_or_insert_default().dock =
+                    Some(DockPosition::Right);
+                defaults.git_panel.get_or_insert_default().dock = Some(DockPosition::Right);
+                defaults.notification_panel.get_or_insert_default().button = Some(false);
+                store
+                    .set_default_settings(&serde_json::to_string(&defaults).unwrap(), cx)
+                    .unwrap();
+            });
+        });
+
+        cx.update(|cx| {
+            let layout = AgentSettings::get_layout(cx);
+            let WindowLayout::Agent(Some(user_layout)) = layout else {
+                panic!("expected agent layout");
+            };
+            assert_eq!(user_layout, PanelLayout::default());
+        });
+
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(
+                        r#"{
+                            "agent": { "dock": "left" },
+                            "project_panel": { "dock": "left" }
+                        }"#,
+                        cx,
+                    )
+                    .unwrap();
+            });
+        });
+
+        cx.update(|cx| {
+            let layout = AgentSettings::get_layout(cx);
+            let WindowLayout::Custom(user_layout) = layout else {
+                panic!("expected custom layout");
+            };
+            assert_eq!(user_layout.agent_dock, Some(DockPosition::Left));
+            assert_eq!(user_layout.project_panel_dock, Some(DockSide::Left));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_set_layout_writes_agent_preset(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            project::DisableAiSettings::register(cx);
+            AgentSettings::register(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.create_dir(settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.insert_file(settings_file(), b"{}".to_vec()).await;
+
+        cx.update(|cx| {
+            AgentSettings::set_layout(WindowLayout::agent(), fs.clone(), cx);
+        });
+        cx.run_until_parked();
+
+        let settings_text = fs.load(settings_file()).await.unwrap();
+        let settings_json: serde_json::Value = serde_json::from_str(&settings_text).unwrap();
+
+        assert_eq!(settings_json["agent"]["dock"], "left");
+        assert_eq!(settings_json["project_panel"]["dock"], "right");
+        assert_eq!(settings_json["outline_panel"]["dock"], "right");
+        assert_eq!(settings_json["collaboration_panel"]["dock"], "right");
+        assert_eq!(settings_json["git_panel"]["dock"], "right");
+        assert_eq!(settings_json["notification_panel"]["button"], false);
     }
 }

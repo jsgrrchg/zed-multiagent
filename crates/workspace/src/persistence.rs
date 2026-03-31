@@ -2435,7 +2435,7 @@ mod tests {
         let workspace2 = multi_workspace.update_in(cx, |mw, window, cx| {
             let workspace = cx.new(|cx| crate::Workspace::test_new(project2.clone(), window, cx));
             workspace.update(cx, |ws, _cx| ws.set_random_database_id());
-            mw.activate(workspace.clone(), cx);
+            mw.activate(workspace.clone(), window, cx);
             workspace
         });
 
@@ -4134,7 +4134,7 @@ mod tests {
             workspace.update(cx, |ws: &mut crate::Workspace, _cx| {
                 ws.set_database_id(workspace2_db_id)
             });
-            mw.activate(workspace.clone(), cx);
+            mw.activate(workspace.clone(), window, cx);
         });
 
         // Save a full workspace row to the DB directly.
@@ -4214,7 +4214,7 @@ mod tests {
             workspace.update(cx, |ws: &mut crate::Workspace, _cx| {
                 ws.set_database_id(ws2_id)
             });
-            mw.activate(workspace.clone(), cx);
+            mw.activate(workspace.clone(), window, cx);
         });
 
         let session_id = "test-zombie-session";
@@ -4310,7 +4310,7 @@ mod tests {
             workspace.update(cx, |ws: &mut crate::Workspace, _cx| {
                 ws.set_database_id(workspace2_db_id)
             });
-            mw.activate(workspace.clone(), cx);
+            mw.activate(workspace.clone(), window, cx);
         });
 
         // Save a full workspace row to the DB directly and let it settle.

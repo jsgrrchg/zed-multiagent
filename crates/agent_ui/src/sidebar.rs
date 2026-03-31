@@ -20,6 +20,7 @@ use menu::{
 };
 use project::Event as ProjectEvent;
 use project::git_store::linked_worktree_short_name;
+use remote::RemoteConnectionOptions;
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
 use std::mem;
@@ -1095,15 +1096,9 @@ impl Sidebar {
                     )
                     .child(label)
                     .when(is_remote, |this| {
-                        this.child(
-                            div()
-                                .id(format!("{id_prefix}remote-project-{ix}"))
-                                .child(
-                                    Icon::new(IconName::Server)
-                                        .size(IconSize::XSmall)
-                                        .color(Color::Muted),
-                                )
-                                .tooltip(Tooltip::text("Remote Project")),
+                        this.when_some(
+                            self.render_remote_project_icon(id_prefix, ix, workspace, cx),
+                            |this, icon| this.child(icon),
                         )
                     })
                     .when(is_collapsed && has_running_threads, |this| {
@@ -1224,6 +1219,37 @@ impl Sidebar {
             .into_any_element()
     }
 
+    fn render_remote_project_icon(
+        &self,
+        id_prefix: &str,
+        ix: usize,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let project = workspace.read(cx).project().read(cx);
+        let remote_connection_options = project.remote_connection_options(cx)?;
+
+        let icon_name = match remote_connection_options {
+            RemoteConnectionOptions::Ssh(_) => IconName::Server,
+            RemoteConnectionOptions::Wsl(_) => IconName::Linux,
+            RemoteConnectionOptions::Docker(_) => IconName::Box,
+            #[cfg(any(test, feature = "test-support"))]
+            RemoteConnectionOptions::Mock(_) => IconName::Server,
+        };
+
+        Some(
+            div()
+                .id(format!("{id_prefix}remote-project-{ix}"))
+                .child(
+                    Icon::new(icon_name)
+                        .size(IconSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .tooltip(Tooltip::text("Remote Project"))
+                .into_any_element(),
+        )
+    }
+
     fn render_sticky_header(
         &self,
         docked_right: bool,
@@ -1317,11 +1343,7 @@ impl Sidebar {
         };
 
         multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.activate(workspace.clone(), cx);
-        });
-
-        multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.focus_active_workspace(window, cx);
+            multi_workspace.activate(workspace.clone(), window, cx);
         });
     }
 
@@ -1667,7 +1689,7 @@ impl Sidebar {
         };
 
         multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.activate(workspace.clone(), cx);
+            multi_workspace.activate(workspace.clone(), window, cx);
         });
 
         workspace.update(cx, |workspace, cx| {
@@ -1774,7 +1796,7 @@ impl Sidebar {
         target_window
             .update(cx, |multi_workspace, window, cx| {
                 window.activate_window();
-                multi_workspace.activate(workspace.clone(), cx);
+                multi_workspace.activate(workspace.clone(), window, cx);
 
                 workspace.update(cx, |workspace, cx| {
                     workspace.open_panel::<AgentPanel>(window, cx);
@@ -2130,7 +2152,7 @@ impl Sidebar {
         };
 
         multi_workspace.update(cx, |multi_workspace, cx| {
-            multi_workspace.activate(workspace.clone(), cx);
+            multi_workspace.activate(workspace.clone(), window, cx);
         });
 
         workspace.update(cx, |workspace, cx| {
