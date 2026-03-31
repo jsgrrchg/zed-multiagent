@@ -296,6 +296,11 @@ impl ModalView for ThreadImportModal {}
 
 impl Render for ThreadImportModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_agents = !self.agent_entries.is_empty();
+        let disabled_import_thread = self.is_importing
+            || !has_agents
+            || self.unchecked_agents.len() == self.agent_entries.len();
+
         let agent_rows = self
             .agent_entries
             .iter()
@@ -307,6 +312,7 @@ impl Render for ThreadImportModal {
                 ListItem::new(("thread-import-agent", ix))
                     .toggle_state(is_focused)
                     .spacing(ListItemSpacing::Sparse)
+                    .disabled(self.is_importing)
                     .child(
                         h_flex()
                             .w_full()
@@ -382,7 +388,6 @@ impl Render for ThreadImportModal {
                 )
             })
             .child(import_button);
-
         v_flex()
             .id("thread-import-modal")
             .key_context("ThreadImportModal")
@@ -413,6 +418,7 @@ impl Render for ThreadImportModal {
                             v_flex()
                                 .id("thread-import-agent-list")
                                 .max_h(rems_from_px(320.))
+                                .pb_1()
                                 .overflow_y_scroll()
                                 .when(has_agents, |this| this.children(agent_rows))
                                 .when(!has_agents, |this| {

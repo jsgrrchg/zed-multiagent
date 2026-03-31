@@ -386,8 +386,8 @@ impl ThreadsArchiveView {
                     .label_size(LabelSize::Small)
                     .style(ButtonStyle::Outlined)
                     .start_icon(
-                        Icon::new(IconName::ArrowDown)
-                            .size(IconSize::XSmall)
+                        Icon::new(IconName::ThreadImport)
+                            .size(IconSize::Small)
                             .color(Color::Muted),
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
