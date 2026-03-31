@@ -9,7 +9,7 @@ use cloud_llm_client::{
     EDIT_PREDICTIONS_USAGE_AMOUNT_HEADER_NAME, EDIT_PREDICTIONS_USAGE_LIMIT_HEADER_NAME, UsageLimit,
 };
 use collections::{HashMap, HashSet, hash_map::Entry};
-use db::kvp::KeyValueStore;
+use db::kvp::KEY_VALUE_STORE;
 use derive_more::Deref;
 use feature_flags::FeatureFlagAppExt;
 use futures::{Future, StreamExt, channel::mpsc};
@@ -714,9 +714,9 @@ impl UserStore {
             cx.emit(Event::OrganizationChanged);
             cx.notify();
 
-            let kvp = KeyValueStore::global(cx);
             db::write_and_log(cx, move || async move {
-                kvp.write_kvp(CURRENT_ORGANIZATION_ID_KEY.into(), organization_id)
+                KEY_VALUE_STORE
+                    .write_kvp(CURRENT_ORGANIZATION_ID_KEY.into(), organization_id)
                     .await
             });
         }
@@ -826,7 +826,7 @@ impl UserStore {
         }
 
         self.organizations = response.organizations.into_iter().map(Arc::new).collect();
-        let persisted_org_id = KeyValueStore::global(cx)
+        let persisted_org_id = KEY_VALUE_STORE
             .read_kvp(CURRENT_ORGANIZATION_ID_KEY)
             .log_err()
             .flatten()

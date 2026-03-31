@@ -9,7 +9,7 @@ use channel::{Channel, ChannelEvent, ChannelStore};
 use client::{ChannelId, Client, Contact, User, UserStore};
 use collections::{HashMap, HashSet};
 use contact_finder::ContactFinder;
-use db::kvp::KeyValueStore;
+use db::kvp::{GLOBAL_KEY_VALUE_STORE, KEY_VALUE_STORE};
 use editor::{Editor, EditorElement, EditorStyle};
 use fuzzy::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
@@ -475,7 +475,7 @@ impl CollabPanel {
                 });
             }
 
-            let favorites: Vec<ChannelId> = KeyValueStore::global(cx)
+            let favorites: Vec<ChannelId> = GLOBAL_KEY_VALUE_STORE
                 .read_kvp("favorite_channels")
                 .ok()
                 .flatten()
@@ -521,17 +521,17 @@ impl CollabPanel {
             Some(self.collapsed_channels.iter().map(|id| id.0).collect())
         };
 
-        let kvp = KeyValueStore::global(cx);
         self.pending_serialization = cx.background_spawn(
             async move {
-                kvp.write_kvp(
-                    serialization_key,
-                    serde_json::to_string(&SerializedCollabPanel {
-                        width,
-                        collapsed_channels,
-                    })?,
-                )
-                .await?;
+                KEY_VALUE_STORE
+                    .write_kvp(
+                        serialization_key,
+                        serde_json::to_string(&SerializedCollabPanel {
+                            width,
+                            collapsed_channels,
+                        })?,
+                    )
+                    .await?;
                 anyhow::Ok(())
             }
             .log_err(),
@@ -1960,11 +1960,10 @@ impl CollabPanel {
             .iter()
             .map(|id| id.0)
             .collect();
-        let kvp_store = KeyValueStore::global(cx);
         self.pending_serialization = cx.background_spawn(
             async move {
                 let json = serde_json::to_string(&favorite_ids)?;
-                kvp_store
+                GLOBAL_KEY_VALUE_STORE
                     .write_kvp("favorite_channels".to_string(), json)
                     .await?;
                 anyhow::Ok(())
