@@ -198,6 +198,9 @@ impl ThreadItem {
 impl RenderOnce for ThreadItem {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let color = cx.theme().colors();
+        let sidebar_base_bg = color
+            .title_bar_background
+            .blend(color.panel_background.opacity(0.32));
         let dot_separator = || {
             Label::new("•")
                 .size(LabelSize::Small)
@@ -282,18 +285,23 @@ impl RenderOnce for ThreadItem {
             HighlightedLabel::new(title, highlight_positions).into_any_element()
         };
 
+        let raw_bg = self.base_bg.unwrap_or(sidebar_base_bg);
+        let apparent_bg = color.background.blend(raw_bg);
         let base_bg = if self.selected {
-            color.element_active
+            apparent_bg.blend(color.element_active)
         } else {
-            self.base_bg.unwrap_or(color.panel_background)
+            apparent_bg
         };
+        let hover_color = color
+            .element_active
+            .blend(color.element_background.opacity(0.2));
+        let hover_bg = apparent_bg.blend(hover_color);
 
-        let gradient_overlay =
-            GradientFade::new(base_bg, color.element_hover, color.element_active)
-                .width(px(64.0))
-                .right(px(-10.0))
-                .gradient_stop(0.75)
-                .group_name("thread-item");
+        let gradient_overlay = GradientFade::new(base_bg, hover_bg, hover_bg)
+            .width(px(64.0))
+            .right(px(-10.0))
+            .gradient_stop(0.75)
+            .group_name("thread-item");
 
         let has_diff_stats = self.added.is_some() || self.removed.is_some();
         let added_count = self.added.unwrap_or(0);
