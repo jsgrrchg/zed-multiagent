@@ -429,6 +429,7 @@ impl GitRepository for FakeGitRepository {
                 path: work_dir,
                 ref_name: branch_ref.into(),
                 sha: head_sha.into(),
+                is_main: true,
             };
             let mut all = vec![main_worktree];
             all.extend(state.worktrees.iter().cloned());
@@ -471,6 +472,7 @@ impl GitRepository for FakeGitRepository {
                         path,
                         ref_name: ref_name.into(),
                         sha: sha.into(),
+                        is_main: false,
                     });
                     state.branches.insert(name);
                     Ok::<(), anyhow::Error>(())

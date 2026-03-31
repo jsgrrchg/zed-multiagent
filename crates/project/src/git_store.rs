@@ -6940,6 +6940,7 @@ fn worktree_to_proto(worktree: &git::repository::Worktree) -> proto::Worktree {
         path: worktree.path.to_string_lossy().to_string(),
         ref_name: worktree.ref_name.to_string(),
         sha: worktree.sha.to_string(),
+        is_main: worktree.is_main,
     }
 }
 
@@ -6948,6 +6949,7 @@ fn proto_to_worktree(proto: &proto::Worktree) -> git::repository::Worktree {
         path: PathBuf::from(proto.path.clone()),
         ref_name: proto.ref_name.clone().into(),
         sha: proto.sha.clone().into(),
+        is_main: proto.is_main,
     }
 }
 
