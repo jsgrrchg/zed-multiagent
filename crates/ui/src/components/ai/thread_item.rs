@@ -34,14 +34,17 @@ pub struct ThreadItem {
     focused: bool,
     hovered: bool,
     docked_right: bool,
+    rounded: bool,
     added: Option<usize>,
     removed: Option<usize>,
+    project_name: Option<SharedString>,
     worktrees: Vec<ThreadItemWorktreeInfo>,
     highlight_positions: Vec<usize>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     action_slot: Option<AnyElement>,
     tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
+    base_bg: Option<Hsla>,
 }
 
 impl ThreadItem {
@@ -58,14 +61,17 @@ impl ThreadItem {
             focused: false,
             hovered: false,
             docked_right: false,
+            rounded: false,
             added: None,
             removed: None,
+            project_name: None,
             worktrees: Vec::new(),
             highlight_positions: Vec::new(),
             on_click: None,
             on_hover: Box::new(|_, _, _| {}),
             action_slot: None,
             tooltip: None,
+            base_bg: None,
         }
     }
 
@@ -116,6 +122,16 @@ impl ThreadItem {
 
     pub fn docked_right(mut self, docked_right: bool) -> Self {
         self.docked_right = docked_right;
+        self
+    }
+
+    pub fn rounded(mut self, rounded: bool) -> Self {
+        self.rounded = rounded;
+        self
+    }
+
+    pub fn project_name(mut self, name: impl Into<SharedString>) -> Self {
+        self.project_name = Some(name.into());
         self
     }
 
@@ -170,6 +186,11 @@ impl ThreadItem {
 
     pub fn tooltip(mut self, tooltip: impl Fn(&mut Window, &mut App) -> AnyView + 'static) -> Self {
         self.tooltip = Some(Box::new(tooltip));
+        self
+    }
+
+    pub fn base_bg(mut self, color: Hsla) -> Self {
+        self.base_bg = Some(color);
         self
     }
 }
@@ -264,7 +285,7 @@ impl RenderOnce for ThreadItem {
         let base_bg = if self.selected {
             color.element_active
         } else {
-            color.panel_background
+            self.base_bg.unwrap_or(color.panel_background)
         };
 
         let gradient_overlay =
@@ -278,6 +299,7 @@ impl RenderOnce for ThreadItem {
         let added_count = self.added.unwrap_or(0);
         let removed_count = self.removed.unwrap_or(0);
         let diff_stat_id = self.id.clone();
+        let has_project_name = self.project_name.is_some();
         let has_worktree = !self.worktrees.is_empty();
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
@@ -297,6 +319,7 @@ impl RenderOnce for ThreadItem {
                 s.when(self.docked_right, |s| s.border_r_2())
                     .border_color(color.border_focused)
             })
+            .when(self.rounded, |s| s.rounded_sm())
             .hover(|s| s.bg(color.element_hover))
             .active(|s| s.bg(color.element_active))
             .on_hover(self.on_hover)
@@ -382,6 +405,14 @@ impl RenderOnce for ThreadItem {
                         .min_w_0()
                         .gap_1p5()
                         .child(icon_container()) // Icon Spacing
+                        .when_some(self.project_name.clone(), |this, project_name| {
+                            this.child(
+                                Label::new(project_name)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .when(has_project_name, |this| this.child(dot_separator()))
                         .children(worktree_chips)
                         .when(has_diff_stats || has_timestamp, |this| {
                             this.child(dot_separator())
@@ -404,30 +435,44 @@ impl RenderOnce for ThreadItem {
                         }),
                 )
             })
-            .when(!has_worktree && (has_diff_stats || has_timestamp), |this| {
-                this.child(
-                    h_flex()
-                        .min_w_0()
-                        .gap_1p5()
-                        .child(icon_container()) // Icon Spacing
-                        .when(has_diff_stats, |this| {
-                            this.child(
-                                DiffStat::new(diff_stat_id, added_count, removed_count)
-                                    .tooltip("Unreviewed changes"),
+            .when(
+                !has_worktree && (has_project_name || has_diff_stats || has_timestamp),
+                |this| {
+                    this.child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(icon_container()) // Icon Spacing
+                            .when_some(self.project_name, |this, project_name| {
+                                this.child(
+                                    Label::new(project_name)
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            })
+                            .when(
+                                has_project_name && (has_diff_stats || has_timestamp),
+                                |this| this.child(dot_separator()),
                             )
-                        })
-                        .when(has_diff_stats && has_timestamp, |this| {
-                            this.child(dot_separator())
-                        })
-                        .when(has_timestamp, |this| {
-                            this.child(
-                                Label::new(timestamp.clone())
-                                    .size(LabelSize::Small)
-                                    .color(Color::Muted),
-                            )
-                        }),
-                )
-            })
+                            .when(has_diff_stats, |this| {
+                                this.child(
+                                    DiffStat::new(diff_stat_id, added_count, removed_count)
+                                        .tooltip("Unreviewed changes"),
+                                )
+                            })
+                            .when(has_diff_stats && has_timestamp, |this| {
+                                this.child(dot_separator())
+                            })
+                            .when(has_timestamp, |this| {
+                                this.child(
+                                    Label::new(timestamp.clone())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Muted),
+                                )
+                            }),
+                    )
+                },
+            )
             .when_some(self.on_click, |this, on_click| this.on_click(on_click))
     }
 }
