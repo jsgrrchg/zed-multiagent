@@ -695,15 +695,18 @@ impl NativeAgent {
         &mut self,
         project: Entity<Project>,
         event: &project::Event,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         let project_id = project.entity_id();
         let Some(state) = self.projects.get_mut(&project_id) else {
             return;
         };
         match event {
-            project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
+            project::Event::WorktreeAdded(_)
+            | project::Event::WorktreeRemoved(_)
+            | project::Event::WorktreeOrderChanged => {
                 state.project_context_needs_refresh.send(()).ok();
+                self.update_thread_folder_paths_for_project(project_id, cx);
             }
             project::Event::WorktreeUpdatedEntries(_, items) => {
                 if items.iter().any(|(path, _, _)| {
@@ -999,6 +1002,50 @@ impl NativeAgent {
                 .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
                 .collect::<Vec<_>>(),
         ))
+    }
+
+    fn update_thread_folder_paths_for_project(
+        &mut self,
+        project_id: EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder_paths) = self.folder_paths_for_project(project_id, cx) else {
+            return;
+        };
+
+        let sessions_to_resave = self
+            .sessions
+            .iter()
+            .filter_map(|(session_id, session)| {
+                if session.project_id != project_id {
+                    return None;
+                }
+
+                let acp_thread = session.acp_thread.read(cx);
+                if acp_thread.parent_session_id().is_some() || session.thread.read(cx).is_empty() {
+                    return None;
+                }
+
+                Some((
+                    session_id.clone(),
+                    session.thread.clone(),
+                    acp_thread.draft_prompt().map(Vec::from),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        for (session_id, thread, draft_prompt) in sessions_to_resave {
+            let save_task = self.spawn_thread_save(
+                session_id.clone(),
+                thread,
+                draft_prompt,
+                folder_paths.clone(),
+                cx,
+            );
+            if let Some(session) = self.sessions.get_mut(&session_id) {
+                session.pending_save = save_task;
+            }
+        }
     }
 
     fn spawn_thread_save(
@@ -2963,6 +3010,97 @@ mod internal_tests {
                 .map(|entry| (entry.id.clone(), entry.title.to_string()))
                 .collect::<Vec<_>>()
         })
+    }
+
+    #[gpui::test]
+    async fn test_worktree_changes_refresh_saved_folder_paths_for_open_root_threads(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/project_a").as_ref()], cx).await;
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        let agent = cx.update(|cx| {
+            NativeAgent::new(thread_store.clone(), Templates::new(), None, fs.clone(), cx)
+        });
+        let connection = NativeAgentConnection(agent.clone());
+
+        let acp_thread = cx
+            .update(|cx| {
+                Rc::new(connection.clone()).new_session(
+                    project.clone(),
+                    Path::new("/project_a"),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let session_id = cx.update(|cx| acp_thread.read(cx).session_id().clone());
+
+        agent.update(cx, |agent, cx| {
+            let session = agent.sessions.get(&session_id).unwrap();
+            session.thread.update(cx, |thread, cx| {
+                thread.set_title("Tracked thread".into(), cx)
+            });
+        });
+        cx.run_until_parked();
+
+        let initial_paths = thread_store.read_with(cx, |store, _cx| {
+            store
+                .thread_from_session_id(&session_id)
+                .expect("thread metadata should exist after the initial save")
+                .folder_paths
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(initial_paths, vec![PathBuf::from("/project_a")]);
+
+        fs.insert_tree("/project_b", json!({ "other.txt": "" }))
+            .await;
+        let (new_worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/project_b", true, cx)
+            })
+            .await
+            .unwrap();
+        cx.read(|cx| new_worktree.read(cx).as_local().unwrap().scan_complete())
+            .await;
+        cx.run_until_parked();
+
+        let mut expanded_paths = thread_store.read_with(cx, |store, _cx| {
+            store
+                .thread_from_session_id(&session_id)
+                .expect("thread metadata should be resaved after adding a worktree")
+                .folder_paths
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        expanded_paths.sort();
+        assert_eq!(
+            expanded_paths,
+            vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")]
+        );
+
+        let worktree_id = cx.read(|cx| new_worktree.read(cx).id());
+        project.update(cx, |project, cx| {
+            project.remove_worktree(worktree_id, cx);
+        });
+        cx.run_until_parked();
+
+        let final_paths = thread_store.read_with(cx, |store, _cx| {
+            store
+                .thread_from_session_id(&session_id)
+                .expect("thread metadata should still exist after removing the worktree")
+                .folder_paths
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(final_paths, vec![PathBuf::from("/project_a")]);
     }
 
     fn init_test(cx: &mut TestAppContext) {
