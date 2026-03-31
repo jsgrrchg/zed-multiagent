@@ -1637,7 +1637,7 @@ impl Sidebar {
         });
 
         workspace.update(cx, |workspace, cx| {
-            workspace.open_panel::<AgentPanel>(window, cx);
+            workspace.reveal_panel::<AgentPanel>(window, cx);
         });
 
         if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
@@ -1743,7 +1743,7 @@ impl Sidebar {
                 multi_workspace.activate(workspace.clone(), window, cx);
 
                 workspace.update(cx, |workspace, cx| {
-                    workspace.open_panel::<AgentPanel>(window, cx);
+                    workspace.reveal_panel::<AgentPanel>(window, cx);
                 });
 
                 if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
