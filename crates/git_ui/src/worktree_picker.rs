@@ -745,7 +745,7 @@ impl PickerDelegate for WorktreeListDelegate {
         if entry.is_new {
             self.create_worktree(&entry.worktree.branch(), secondary, None, window, cx);
         } else {
-            self.open_worktree(&entry.worktree.path, secondary, window, cx);
+            self.open_worktree(&entry.worktree.path, !secondary, window, cx);
         }
 
         cx.emit(DismissEvent);
