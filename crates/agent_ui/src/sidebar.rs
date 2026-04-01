@@ -1,4 +1,5 @@
 use crate::connection_view::agent_thread_tab_status;
+use crate::project_group_builder::ProjectGroupBuilder;
 use crate::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
 };
@@ -24,12 +25,10 @@ use remote::RemoteConnectionOptions;
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
 use std::mem;
-use std::path::Path;
-use std::sync::Arc;
 use theme::ActiveTheme;
 use ui::{
     AgentThreadStatus, ButtonStyle, CommonAnimationExt as _, HighlightedLabel, IconButtonShape,
-    ListItem, Tab, ThreadItem, Tooltip, WithScrollbar, prelude::*,
+    ListItem, Tab, ThreadItem, ThreadItemWorktreeInfo, Tooltip, WithScrollbar, prelude::*,
 };
 use util::ResultExt as _;
 use util::path_list::PathList;
@@ -115,6 +114,13 @@ enum ThreadEntryWorkspace {
 }
 
 #[derive(Clone)]
+struct WorktreeInfo {
+    name: SharedString,
+    full_path: SharedString,
+    highlight_positions: Vec<usize>,
+}
+
+#[derive(Clone)]
 struct ThreadEntry {
     agent: Agent,
     session_info: acp_thread::AgentSessionInfo,
@@ -125,8 +131,7 @@ struct ThreadEntry {
     is_live: bool,
     is_background: bool,
     highlight_positions: Vec<usize>,
-    worktree_name: Option<SharedString>,
-    worktree_highlight_positions: Vec<usize>,
+    worktrees: Vec<WorktreeInfo>,
     diff_stats: DiffStats,
 }
 
@@ -224,19 +229,26 @@ fn workspace_path_list(workspace: &Entity<Workspace>, cx: &App) -> PathList {
     PathList::new(&workspace.read(cx).root_paths(cx))
 }
 
-fn workspace_label_from_path_list(path_list: &PathList) -> SharedString {
-    let mut names = Vec::with_capacity(path_list.paths().len());
-    for abs_path in path_list.paths() {
-        if let Some(name) = abs_path.file_name() {
-            names.push(name.to_string_lossy().to_string());
-        }
-    }
-    if names.is_empty() {
-        // TODO: Can we do something better in this case?
-        "Empty Workspace".into()
-    } else {
-        names.join(", ").into()
-    }
+fn worktree_info_from_thread_paths(
+    folder_paths: &PathList,
+    project_groups: &ProjectGroupBuilder,
+) -> Vec<WorktreeInfo> {
+    folder_paths
+        .paths()
+        .iter()
+        .filter_map(|path| {
+            let canonical_path = project_groups.canonicalize_path(path);
+            if canonical_path == path.as_path() {
+                None
+            } else {
+                Some(WorktreeInfo {
+                    name: linked_worktree_short_name(canonical_path, path).unwrap_or_default(),
+                    full_path: SharedString::from(path.display().to_string()),
+                    highlight_positions: Vec::new(),
+                })
+            }
+        })
+        .collect()
 }
 
 pub struct Sidebar {
@@ -502,7 +514,6 @@ impl Sidebar {
             return;
         };
         let mw = multi_workspace.read(cx);
-        let workspaces = mw.workspaces().to_vec();
         let active_workspace = mw.workspaces().get(mw.active_workspace_index()).cloned();
 
         self.focused_thread = active_workspace
@@ -535,114 +546,47 @@ impl Sidebar {
         // Compute active_entry_index inline during the build pass.
         let mut active_entry_index: Option<usize> = None;
 
-        // Identify absorbed workspaces in a single pass. A workspace is
-        // "absorbed" when it points at a git worktree checkout whose main
-        // repo is open as another workspace — its threads appear under the
-        // main repo's header instead of getting their own.
-        let mut main_repo_workspace: HashMap<Arc<Path>, usize> = HashMap::new();
-        let mut absorbed: HashMap<usize, (usize, SharedString)> = HashMap::new();
-        let mut pending: HashMap<Arc<Path>, Vec<(usize, SharedString, Arc<Path>)>> = HashMap::new();
-        let mut absorbed_workspace_by_path: HashMap<Arc<Path>, usize> = HashMap::new();
-        let workspace_indices_by_path: HashMap<Arc<Path>, Vec<usize>> = workspaces
-            .iter()
-            .enumerate()
-            .flat_map(|(index, workspace)| {
-                let paths = workspace_path_list(workspace, cx).paths().to_vec();
-                paths
-                    .into_iter()
-                    .map(move |path| (Arc::from(path.as_path()), index))
-            })
-            .fold(HashMap::new(), |mut map, (path, index)| {
-                map.entry(path).or_default().push(index);
-                map
-            });
+        let project_groups = ProjectGroupBuilder::from_multiworkspace(mw, cx);
 
-        for (i, workspace) in workspaces.iter().enumerate() {
-            for snapshot in root_repository_snapshots(workspace, cx) {
-                if snapshot.work_directory_abs_path == snapshot.original_repo_abs_path {
-                    main_repo_workspace
-                        .entry(snapshot.work_directory_abs_path.clone())
-                        .or_insert(i);
-
-                    for git_worktree in snapshot.linked_worktrees() {
-                        let worktree_path: Arc<Path> = Arc::from(git_worktree.path.as_path());
-                        if let Some(worktree_indices) =
-                            workspace_indices_by_path.get(worktree_path.as_ref())
-                        {
-                            for &worktree_idx in worktree_indices {
-                                if worktree_idx == i {
-                                    continue;
-                                }
-
-                                let worktree_name = linked_worktree_short_name(
-                                    &snapshot.original_repo_abs_path,
-                                    &git_worktree.path,
-                                )
-                                .unwrap_or_default();
-                                absorbed.insert(worktree_idx, (i, worktree_name.clone()));
-                                absorbed_workspace_by_path
-                                    .insert(worktree_path.clone(), worktree_idx);
-                            }
-                        }
-                    }
-
-                    if let Some(waiting) = pending.remove(&snapshot.work_directory_abs_path) {
-                        for (ws_idx, name, ws_path) in waiting {
-                            absorbed.insert(ws_idx, (i, name));
-                            absorbed_workspace_by_path.insert(ws_path, ws_idx);
-                        }
-                    }
-                } else {
-                    let name: SharedString = snapshot
-                        .work_directory_abs_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .to_string()
-                        .into();
-                    if let Some(&main_idx) =
-                        main_repo_workspace.get(&snapshot.original_repo_abs_path)
-                    {
-                        absorbed.insert(i, (main_idx, name));
-                        absorbed_workspace_by_path
-                            .insert(snapshot.work_directory_abs_path.clone(), i);
-                    } else {
-                        pending
-                            .entry(snapshot.original_repo_abs_path.clone())
-                            .or_default()
-                            .push((i, name, snapshot.work_directory_abs_path.clone()));
-                    }
-                }
-            }
-        }
-
-        for (ws_index, workspace) in workspaces.iter().enumerate() {
-            if absorbed.contains_key(&ws_index) {
-                continue;
-            }
-
-            let path_list = workspace_path_list(workspace, cx);
-            let label = workspace_label_from_path_list(&path_list);
-
+        for (group_name, group) in project_groups.groups() {
+            let path_list = group_name.path_list().clone();
             let is_collapsed = self.collapsed_groups.contains(&path_list);
             let should_load_threads = !is_collapsed || !query.is_empty();
-            let live_infos = Self::all_thread_infos_for_workspace(workspace, cx);
-            let has_running_threads = live_infos
+            let label = group_name.display_name();
+            let is_active_group = active_workspace
+                .as_ref()
+                .is_some_and(|active| group.workspaces.contains(active));
+            let representative_workspace = active_workspace
+                .as_ref()
+                .filter(|_| is_active_group)
+                .unwrap_or_else(|| group.first_workspace());
+            let live_infos: Vec<_> = group
+                .workspaces
                 .iter()
-                .any(|info| info.status == AgentThreadStatus::Running);
-            let waiting_thread_count = live_infos
-                .iter()
-                .filter(|info| info.status == AgentThreadStatus::WaitingForConfirmation)
-                .count();
+                .flat_map(|workspace| Self::all_thread_infos_for_workspace(workspace, cx))
+                .collect();
 
             let mut threads: Vec<ThreadEntry> = Vec::new();
+            let mut has_running_threads = false;
+            let mut waiting_thread_count: usize = 0;
 
-            if should_load_threads {
+            if should_load_threads && thread_store.is_some() {
                 let mut seen_session_ids: HashSet<acp::SessionId> = HashSet::new();
+                let thread_store = thread_store
+                    .as_ref()
+                    .expect("checked above that thread store exists");
 
-                if let Some(ref thread_store) = thread_store {
-                    for meta in thread_store.read(cx).threads_for_paths(&path_list) {
-                        seen_session_ids.insert(meta.id.clone());
+                for workspace in &group.workspaces {
+                    let workspace_path_list = workspace_path_list(workspace, cx);
+
+                    for meta in thread_store
+                        .read(cx)
+                        .threads_for_paths(&workspace_path_list)
+                    {
+                        if !seen_session_ids.insert(meta.id.clone()) {
+                            continue;
+                        }
+
                         threads.push(ThreadEntry {
                             agent: Agent::NativeAgent,
                             session_info: meta.into(),
@@ -653,80 +597,76 @@ impl Sidebar {
                             is_live: false,
                             is_background: false,
                             highlight_positions: Vec::new(),
-                            worktree_name: None,
-                            worktree_highlight_positions: Vec::new(),
+                            worktrees: worktree_info_from_thread_paths(
+                                &meta.folder_paths,
+                                &project_groups,
+                            ),
                             diff_stats: DiffStats::default(),
                         });
                     }
                 }
 
-                // Load threads from linked git worktrees of this workspace's repos.
-                if let Some(ref thread_store) = thread_store {
-                    let mut linked_worktree_queries: Vec<(PathList, SharedString, Arc<Path>)> =
-                        Vec::new();
-                    for snapshot in root_repository_snapshots(workspace, cx) {
-                        if snapshot.work_directory_abs_path != snapshot.original_repo_abs_path {
+                let linked_worktree_path_lists = group
+                    .workspaces
+                    .iter()
+                    .flat_map(|workspace| root_repository_snapshots(workspace, cx))
+                    .filter(|snapshot| {
+                        snapshot.work_directory_abs_path == snapshot.original_repo_abs_path
+                    })
+                    .flat_map(|snapshot| {
+                        snapshot
+                            .linked_worktrees()
+                            .iter()
+                            .filter(|worktree| {
+                                project_groups.group_owns_worktree(
+                                    group,
+                                    &path_list,
+                                    &worktree.path,
+                                )
+                            })
+                            .map(|worktree| PathList::new(std::slice::from_ref(&worktree.path)))
+                            .collect::<Vec<_>>()
+                    });
+
+                for worktree_path_list in linked_worktree_path_lists {
+                    for meta in thread_store.read(cx).threads_for_paths(&worktree_path_list) {
+                        if !seen_session_ids.insert(meta.id.clone()) {
                             continue;
                         }
-                        for git_worktree in snapshot.linked_worktrees() {
-                            let name = git_worktree
-                                .path
-                                .file_name()
-                                .unwrap_or_default()
-                                .to_string_lossy()
-                                .to_string();
-                            linked_worktree_queries.push((
-                                PathList::new(std::slice::from_ref(&git_worktree.path)),
-                                name.into(),
-                                Arc::from(git_worktree.path.as_path()),
-                            ));
-                        }
-                    }
 
-                    for (worktree_path_list, worktree_name, worktree_path) in
-                        &linked_worktree_queries
-                    {
-                        let target_workspace =
-                            match absorbed_workspace_by_path.get(worktree_path.as_ref()) {
-                                Some(&idx) => ThreadEntryWorkspace::Open(workspaces[idx].clone()),
-                                None => ThreadEntryWorkspace::Closed(worktree_path_list.clone()),
-                            };
-
-                        for meta in thread_store.read(cx).threads_for_paths(worktree_path_list) {
-                            if !seen_session_ids.insert(meta.id.clone()) {
-                                continue;
-                            }
-                            threads.push(ThreadEntry {
-                                agent: Agent::NativeAgent,
-                                session_info: meta.into(),
-                                icon: IconName::ZedAgent,
-                                icon_from_external_svg: None,
-                                status: AgentThreadStatus::default(),
-                                workspace: target_workspace.clone(),
-                                is_live: false,
-                                is_background: false,
-                                highlight_positions: Vec::new(),
-                                worktree_name: Some(worktree_name.clone()),
-                                worktree_highlight_positions: Vec::new(),
-                                diff_stats: DiffStats::default(),
-                            });
-                        }
+                        threads.push(ThreadEntry {
+                            agent: Agent::NativeAgent,
+                            session_info: meta.into(),
+                            icon: IconName::ZedAgent,
+                            icon_from_external_svg: None,
+                            status: AgentThreadStatus::default(),
+                            workspace: ThreadEntryWorkspace::Closed(meta.folder_paths.clone()),
+                            is_live: false,
+                            is_background: false,
+                            highlight_positions: Vec::new(),
+                            worktrees: worktree_info_from_thread_paths(
+                                &meta.folder_paths,
+                                &project_groups,
+                            ),
+                            diff_stats: DiffStats::default(),
+                        });
                     }
                 }
 
-                if !live_infos.is_empty() {
-                    let thread_index_by_session: HashMap<acp::SessionId, usize> = threads
-                        .iter()
-                        .enumerate()
-                        .map(|(i, t)| (t.session_info.session_id.clone(), i))
-                        .collect();
+                let mut live_info_by_session: HashMap<&acp::SessionId, &ActiveThreadInfo> =
+                    HashMap::new();
+                for info in &live_infos {
+                    live_info_by_session.insert(&info.session_id, info);
+                    if info.status == AgentThreadStatus::Running {
+                        has_running_threads = true;
+                    }
+                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                        waiting_thread_count += 1;
+                    }
+                }
 
-                    for info in &live_infos {
-                        let Some(&idx) = thread_index_by_session.get(&info.session_id) else {
-                            continue;
-                        };
-
-                        let thread = &mut threads[idx];
+                for thread in &mut threads {
+                    if let Some(info) = live_info_by_session.get(&thread.session_info.session_id) {
                         thread.session_info.title = Some(info.title.clone());
                         thread.status = info.status;
                         thread.icon = info.icon;
@@ -735,25 +675,27 @@ impl Sidebar {
                         thread.is_background = info.is_background;
                         thread.diff_stats = info.diff_stats;
                     }
-                }
 
-                // Update notification state for live threads in the same pass.
-                let is_active_workspace = active_workspace
-                    .as_ref()
-                    .is_some_and(|active| active == workspace);
-
-                for thread in &threads {
                     let session_id = &thread.session_info.session_id;
                     if thread.is_background && thread.status == AgentThreadStatus::Completed {
                         notified_threads.insert(session_id.clone());
-                    } else if thread.status == AgentThreadStatus::Completed
-                        && !is_active_workspace
+                    }
+
+                    let is_thread_workspace_active = match &thread.workspace {
+                        ThreadEntryWorkspace::Open(thread_workspace) => active_workspace
+                            .as_ref()
+                            .is_some_and(|active| active == thread_workspace),
+                        ThreadEntryWorkspace::Closed(_) => false,
+                    };
+
+                    if thread.status == AgentThreadStatus::Completed
+                        && !is_thread_workspace_active
                         && old_statuses.get(session_id) == Some(&AgentThreadStatus::Running)
                     {
                         notified_threads.insert(session_id.clone());
                     }
 
-                    if is_active_workspace && !thread.is_background {
+                    if is_thread_workspace_active && !thread.is_background {
                         notified_threads.remove(session_id);
                     }
                 }
@@ -765,6 +707,15 @@ impl Sidebar {
                     let b_time = b.session_info.created_at.or(b.session_info.updated_at);
                     b_time.cmp(&a_time)
                 });
+            } else {
+                for info in &live_infos {
+                    if info.status == AgentThreadStatus::Running {
+                        has_running_threads = true;
+                    }
+                    if info.status == AgentThreadStatus::WaitingForConfirmation {
+                        waiting_thread_count += 1;
+                    }
+                }
             }
 
             if !query.is_empty() {
@@ -785,12 +736,13 @@ impl Sidebar {
                     if let Some(positions) = fuzzy_match_positions(&query, title) {
                         thread.highlight_positions = positions;
                     }
-                    if let Some(worktree_name) = &thread.worktree_name {
-                        if let Some(positions) = fuzzy_match_positions(&query, worktree_name) {
-                            thread.worktree_highlight_positions = positions;
+                    let mut worktree_matched = false;
+                    for worktree in &mut thread.worktrees {
+                        if let Some(positions) = fuzzy_match_positions(&query, &worktree.name) {
+                            worktree.highlight_positions = positions;
+                            worktree_matched = true;
                         }
                     }
-                    let worktree_matched = !thread.worktree_highlight_positions.is_empty();
                     if workspace_matched
                         || !thread.highlight_positions.is_empty()
                         || worktree_matched
@@ -803,11 +755,7 @@ impl Sidebar {
                     continue;
                 }
 
-                if active_entry_index.is_none()
-                    && self.focused_thread.is_none()
-                    && active_workspace
-                        .as_ref()
-                        .is_some_and(|active| active == workspace)
+                if active_entry_index.is_none() && self.focused_thread.is_none() && is_active_group
                 {
                     active_entry_index = Some(entries.len());
                 }
@@ -815,7 +763,7 @@ impl Sidebar {
                 entries.push(ListEntry::ProjectHeader {
                     path_list: path_list.clone(),
                     label,
-                    workspace: workspace.clone(),
+                    workspace: representative_workspace.clone(),
                     highlight_positions: workspace_highlight_positions,
                     has_threads,
                     has_running_threads,
@@ -839,11 +787,7 @@ impl Sidebar {
                 let has_threads = !threads.is_empty();
 
                 // Check if this header is the active entry before pushing it.
-                if active_entry_index.is_none()
-                    && self.focused_thread.is_none()
-                    && active_workspace
-                        .as_ref()
-                        .is_some_and(|active| active == workspace)
+                if active_entry_index.is_none() && self.focused_thread.is_none() && is_active_group
                 {
                     active_entry_index = Some(entries.len());
                 }
@@ -851,7 +795,7 @@ impl Sidebar {
                 entries.push(ListEntry::ProjectHeader {
                     path_list: path_list.clone(),
                     label,
-                    workspace: workspace.clone(),
+                    workspace: representative_workspace.clone(),
                     highlight_positions: Vec::new(),
                     has_threads,
                     has_running_threads,
@@ -895,7 +839,7 @@ impl Sidebar {
                 if total == 0 {
                     entries.push(ListEntry::NewThread {
                         path_list: path_list.clone(),
-                        workspace: workspace.clone(),
+                        workspace: representative_workspace.clone(),
                     });
                 }
             }
@@ -2037,10 +1981,17 @@ impl Sidebar {
             .when_some(thread.icon_from_external_svg.clone(), |this, svg| {
                 this.custom_icon_from_external_svg(svg)
             })
-            .when_some(thread.worktree_name.clone(), |this, name| {
-                this.worktree(name)
-            })
-            .worktree_highlight_positions(thread.worktree_highlight_positions.clone())
+            .worktrees(
+                thread
+                    .worktrees
+                    .iter()
+                    .map(|worktree| ThreadItemWorktreeInfo {
+                        name: worktree.name.clone(),
+                        full_path: worktree.full_path.clone(),
+                        highlight_positions: worktree.highlight_positions.clone(),
+                    })
+                    .collect(),
+            )
             .when_some(timestamp, |this, ts| this.timestamp(ts))
             .highlight_positions(thread.highlight_positions.to_vec())
             .status(thread.status)
@@ -2707,11 +2658,21 @@ mod tests {
                             } else {
                                 ""
                             };
+                            let mut seen_names: Vec<&str> = Vec::new();
                             let worktree = thread
-                                .worktree_name
-                                .as_ref()
-                                .map(|name| format!(" {{{}}}", name))
-                                .unwrap_or_default();
+                                .worktrees
+                                .iter()
+                                .filter_map(|worktree| {
+                                    let name = worktree.name.as_ref();
+                                    if seen_names.contains(&name) {
+                                        None
+                                    } else {
+                                        seen_names.push(name);
+                                        Some(format!(" {{{}}}", name))
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(",");
                             format!(
                                 "  {}{}{}{}{}{}",
                                 title, worktree, active, status_str, notified, selected
@@ -3103,8 +3064,7 @@ mod tests {
                     is_live: false,
                     is_background: false,
                     highlight_positions: Vec::new(),
-                    worktree_name: None,
-                    worktree_highlight_positions: Vec::new(),
+                    worktrees: Vec::new(),
                     diff_stats: DiffStats::default(),
                 }),
                 // Active thread with Running status
@@ -3125,8 +3085,7 @@ mod tests {
                     is_live: true,
                     is_background: false,
                     highlight_positions: Vec::new(),
-                    worktree_name: None,
-                    worktree_highlight_positions: Vec::new(),
+                    worktrees: Vec::new(),
                     diff_stats: DiffStats::default(),
                 }),
                 // Active thread with Error status
@@ -3147,8 +3106,7 @@ mod tests {
                     is_live: true,
                     is_background: false,
                     highlight_positions: Vec::new(),
-                    worktree_name: None,
-                    worktree_highlight_positions: Vec::new(),
+                    worktrees: Vec::new(),
                     diff_stats: DiffStats::default(),
                 }),
                 // Thread with WaitingForConfirmation status, not active
@@ -3169,8 +3127,7 @@ mod tests {
                     is_live: false,
                     is_background: false,
                     highlight_positions: Vec::new(),
-                    worktree_name: None,
-                    worktree_highlight_positions: Vec::new(),
+                    worktrees: Vec::new(),
                     diff_stats: DiffStats::default(),
                 }),
                 // Background thread that completed (should show notification)
@@ -3191,8 +3148,7 @@ mod tests {
                     is_live: true,
                     is_background: true,
                     highlight_positions: Vec::new(),
-                    worktree_name: None,
-                    worktree_highlight_positions: Vec::new(),
+                    worktrees: Vec::new(),
                     diff_stats: DiffStats::default(),
                 }),
                 // View More entry
@@ -4899,14 +4855,14 @@ mod tests {
         multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
         cx.run_until_parked();
 
-        // Without the main repo, each worktree has its own header.
+        // Even without the main repo open, both worktree checkouts should
+        // already group under the canonical main repo path.
         assert_eq!(
             visible_entries_as_strings(&sidebar, cx),
             vec![
-                "v [wt-feature-a]",
-                "  Thread A",
-                "v [wt-feature-b]",
-                "  Thread B",
+                "v [project]",
+                "  Thread A {wt-feature-a}",
+                "  Thread B {wt-feature-b}",
             ]
         );
 
@@ -4963,6 +4919,217 @@ mod tests {
         assert_eq!(
             visible_entries_as_strings(&sidebar, cx),
             vec!["v [project]", "  Thread A {wt-feature-a}",]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_multi_worktree_thread_shows_multiple_chips(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        fs.insert_tree(
+            "/project_a",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "olivetti": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/olivetti",
+                        },
+                        "selectric": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/selectric",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/project_b",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "olivetti": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/olivetti",
+                        },
+                        "selectric": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/selectric",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+
+        for (repo, branch) in &[
+            ("project_a", "olivetti"),
+            ("project_a", "selectric"),
+            ("project_b", "olivetti"),
+            ("project_b", "selectric"),
+        ] {
+            let worktree_path = format!("/worktrees/{repo}/{branch}/{repo}");
+            let gitdir = format!("gitdir: /{repo}/.git/worktrees/{branch}");
+            fs.insert_tree(
+                &worktree_path,
+                serde_json::json!({
+                    ".git": gitdir,
+                    "src": {},
+                }),
+            )
+            .await;
+        }
+
+        for repo in &["project_a", "project_b"] {
+            let git_path = format!("/{repo}/.git");
+            fs.with_git_state(std::path::Path::new(&git_path), false, |state| {
+                for branch in &["olivetti", "selectric"] {
+                    state.worktrees.push(git::repository::Worktree {
+                        path: std::path::PathBuf::from(format!(
+                            "/worktrees/{repo}/{branch}/{repo}"
+                        )),
+                        ref_name: format!("refs/heads/{branch}").into(),
+                        sha: "aaa".into(),
+                    });
+                }
+            })
+            .unwrap();
+        }
+
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let project = project::Project::test(
+            fs.clone(),
+            [
+                "/worktrees/project_a/olivetti/project_a".as_ref(),
+                "/worktrees/project_b/selectric/project_b".as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+
+        let thread_paths = PathList::new(&[
+            std::path::PathBuf::from("/worktrees/project_a/olivetti/project_a"),
+            std::path::PathBuf::from("/worktrees/project_b/selectric/project_b"),
+        ]);
+        save_named_thread("wt-thread", "Cross Worktree Thread", &thread_paths, cx).await;
+
+        multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+        cx.run_until_parked();
+
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec![
+                "v [project_a, project_b]",
+                "  Cross Worktree Thread {olivetti}, {selectric}",
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_same_named_worktree_chips_are_deduplicated(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        fs.insert_tree(
+            "/project_a",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "olivetti": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/olivetti",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/project_b",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "olivetti": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/olivetti",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+
+        for repo in &["project_a", "project_b"] {
+            let worktree_path = format!("/worktrees/{repo}/olivetti/{repo}");
+            let gitdir = format!("gitdir: /{repo}/.git/worktrees/olivetti");
+            fs.insert_tree(
+                &worktree_path,
+                serde_json::json!({
+                    ".git": gitdir,
+                    "src": {},
+                }),
+            )
+            .await;
+
+            let git_path = format!("/{repo}/.git");
+            fs.with_git_state(std::path::Path::new(&git_path), false, |state| {
+                state.worktrees.push(git::repository::Worktree {
+                    path: std::path::PathBuf::from(format!("/worktrees/{repo}/olivetti/{repo}")),
+                    ref_name: "refs/heads/olivetti".into(),
+                    sha: "aaa".into(),
+                });
+            })
+            .unwrap();
+        }
+
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let project = project::Project::test(
+            fs.clone(),
+            [
+                "/worktrees/project_a/olivetti/project_a".as_ref(),
+                "/worktrees/project_b/olivetti/project_b".as_ref(),
+            ],
+            cx,
+        )
+        .await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+
+        let thread_paths = PathList::new(&[
+            std::path::PathBuf::from("/worktrees/project_a/olivetti/project_a"),
+            std::path::PathBuf::from("/worktrees/project_b/olivetti/project_b"),
+        ]);
+        save_named_thread("wt-thread", "Cross Worktree Thread", &thread_paths, cx).await;
+
+        multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+        cx.run_until_parked();
+
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec![
+                "v [project_a, project_b]",
+                "  Cross Worktree Thread {olivetti}",
+            ]
         );
     }
 
@@ -5169,8 +5336,10 @@ mod tests {
                             .as_ref()
                             .map(|title| title.as_ref())
                             == Some("WT Thread")
-                            && thread.worktree_name.as_ref().map(|name| name.as_ref())
-                                == Some("wt-feature-a") =>
+                            && thread
+                                .worktrees
+                                .iter()
+                                .any(|worktree| worktree.name == "wt-feature-a") =>
                     {
                         saw_expected_thread = true;
                     }
@@ -5182,10 +5351,11 @@ mod tests {
                             .map(|title| title.as_ref())
                             .unwrap_or("Untitled");
                         let worktree_name = thread
-                            .worktree_name
-                            .as_ref()
-                            .map(|name| name.as_ref())
-                            .unwrap_or("<none>");
+                            .worktrees
+                            .iter()
+                            .map(|worktree| worktree.name.as_ref())
+                            .collect::<Vec<_>>()
+                            .join(", ");
                         panic!(
                             "unexpected sidebar thread while opening linked worktree thread: title=`{title}`, worktree=`{worktree_name}`"
                         );
@@ -5733,6 +5903,90 @@ mod tests {
                 .read_with(cx_current, |mw, _| mw.workspaces().len())
                 .unwrap(),
             1
+        );
+    }
+
+    #[gpui::test]
+    async fn test_linked_worktree_threads_not_duplicated_across_groups(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        fs.insert_tree(
+            "/project",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "feature-a": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/feature-a",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/wt-feature-a",
+            serde_json::json!({
+                ".git": "gitdir: /project/.git/worktrees/feature-a",
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/other",
+            serde_json::json!({
+                ".git": {},
+                "src": {},
+            }),
+        )
+        .await;
+
+        fs.with_git_state(std::path::Path::new("/project/.git"), false, |state| {
+            state.worktrees.push(git::repository::Worktree {
+                path: std::path::PathBuf::from("/wt-feature-a"),
+                ref_name: "refs/heads/feature-a".into(),
+                sha: "aaa".into(),
+            });
+        })
+        .unwrap();
+
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let project_only = project::Project::test(fs.clone(), ["/project".as_ref()], cx).await;
+        project_only
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let multi_root =
+            project::Project::test(fs.clone(), ["/other".as_ref(), "/project".as_ref()], cx).await;
+        multi_root
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            MultiWorkspace::test_new(project_only.clone(), window, cx)
+        });
+        multi_workspace.update_in(cx, |multi_workspace, window, cx| {
+            multi_workspace.test_add_workspace(multi_root.clone(), window, cx);
+        });
+
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+        let worktree_paths = PathList::new(&[std::path::PathBuf::from("/wt-feature-a")]);
+        save_named_thread("wt-thread", "Worktree Thread", &worktree_paths, cx).await;
+
+        multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+        cx.run_until_parked();
+
+        assert_eq!(
+            visible_entries_as_strings(&sidebar, cx),
+            vec![
+                "v [project]",
+                "  Worktree Thread {wt-feature-a}",
+                "v [other, project]",
+                "  [+ New Thread]",
+            ]
         );
     }
 }

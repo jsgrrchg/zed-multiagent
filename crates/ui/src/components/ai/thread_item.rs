@@ -14,6 +14,13 @@ pub enum AgentThreadStatus {
     Error,
 }
 
+#[derive(Clone)]
+pub struct ThreadItemWorktreeInfo {
+    pub name: SharedString,
+    pub full_path: SharedString,
+    pub highlight_positions: Vec<usize>,
+}
+
 #[derive(IntoElement, RegisterComponent)]
 pub struct ThreadItem {
     id: ElementId,
@@ -29,9 +36,8 @@ pub struct ThreadItem {
     docked_right: bool,
     added: Option<usize>,
     removed: Option<usize>,
-    worktree: Option<SharedString>,
+    worktrees: Vec<ThreadItemWorktreeInfo>,
     highlight_positions: Vec<usize>,
-    worktree_highlight_positions: Vec<usize>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
     on_hover: Box<dyn Fn(&bool, &mut Window, &mut App) + 'static>,
     action_slot: Option<AnyElement>,
@@ -54,9 +60,8 @@ impl ThreadItem {
             docked_right: false,
             added: None,
             removed: None,
-            worktree: None,
+            worktrees: Vec::new(),
             highlight_positions: Vec::new(),
-            worktree_highlight_positions: Vec::new(),
             on_click: None,
             on_hover: Box::new(|_, _, _| {}),
             action_slot: None,
@@ -115,7 +120,16 @@ impl ThreadItem {
     }
 
     pub fn worktree(mut self, worktree: impl Into<SharedString>) -> Self {
-        self.worktree = Some(worktree.into());
+        self.worktrees.push(ThreadItemWorktreeInfo {
+            name: worktree.into(),
+            full_path: SharedString::new_static(""),
+            highlight_positions: Vec::new(),
+        });
+        self
+    }
+
+    pub fn worktrees(mut self, worktrees: Vec<ThreadItemWorktreeInfo>) -> Self {
+        self.worktrees = worktrees;
         self
     }
 
@@ -125,7 +139,9 @@ impl ThreadItem {
     }
 
     pub fn worktree_highlight_positions(mut self, positions: Vec<usize>) -> Self {
-        self.worktree_highlight_positions = positions;
+        if let Some(worktree) = self.worktrees.first_mut() {
+            worktree.highlight_positions = positions;
+        }
         self
     }
 
@@ -262,7 +278,7 @@ impl RenderOnce for ThreadItem {
         let added_count = self.added.unwrap_or(0);
         let removed_count = self.removed.unwrap_or(0);
         let diff_stat_id = self.id.clone();
-        let has_worktree = self.worktree.is_some();
+        let has_worktree = !self.worktrees.is_empty();
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
 
@@ -305,26 +321,68 @@ impl RenderOnce for ThreadItem {
                         this.when_some(self.action_slot, |this, slot| this.child(slot))
                     }),
             )
-            .when_some(self.worktree, |this, worktree| {
-                let worktree_highlight_positions = self.worktree_highlight_positions;
-                let worktree_label = if worktree_highlight_positions.is_empty() {
-                    Label::new(worktree)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .into_any_element()
+            .when(has_worktree, |this| {
+                let worktree_tooltip: SharedString = self
+                    .worktrees
+                    .iter()
+                    .map(|worktree| worktree.full_path.as_ref())
+                    .filter(|path| !path.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .into();
+                let worktree_tooltip_title = if self.worktrees.len() > 1 {
+                    "Thread Running in Local Git Worktrees"
                 } else {
-                    HighlightedLabel::new(worktree, worktree_highlight_positions)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .into_any_element()
+                    "Thread Running in a Local Git Worktree"
                 };
+
+                let mut seen_names: Vec<SharedString> = Vec::new();
+                let mut worktree_chips: Vec<AnyElement> = Vec::new();
+                for worktree in self.worktrees {
+                    if seen_names.contains(&worktree.name) {
+                        continue;
+                    }
+
+                    let chip_index = seen_names.len();
+                    seen_names.push(worktree.name.clone());
+                    let worktree_label = if worktree.highlight_positions.is_empty() {
+                        Label::new(worktree.name.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .into_any_element()
+                    } else {
+                        HighlightedLabel::new(worktree.name.clone(), worktree.highlight_positions)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .into_any_element()
+                    };
+                    let tooltip_title = worktree_tooltip_title;
+                    let tooltip_meta = worktree_tooltip.clone();
+                    let chip = h_flex()
+                        .id(format!("{}-worktree-{chip_index}", self.id.clone()))
+                        .gap_0p5()
+                        .child(
+                            Icon::new(IconName::GitWorktree)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .child(worktree_label);
+                    let chip = if tooltip_meta.is_empty() {
+                        chip
+                    } else {
+                        chip.tooltip(move |_, cx| {
+                            Tooltip::with_meta(tooltip_title, None, tooltip_meta.clone(), cx)
+                        })
+                    };
+                    worktree_chips.push(chip.into_any_element());
+                }
 
                 this.child(
                     h_flex()
                         .min_w_0()
                         .gap_1p5()
                         .child(icon_container()) // Icon Spacing
-                        .child(worktree_label)
+                        .children(worktree_chips)
                         .when(has_diff_stats || has_timestamp, |this| {
                             this.child(dot_separator())
                         })
@@ -479,7 +537,18 @@ impl Component for ThreadItem {
                     .child(
                         ThreadItem::new("ti-5b", "Full metadata example")
                             .icon(IconName::AiClaude)
-                            .worktree("my-project")
+                            .worktrees(vec![
+                                ThreadItemWorktreeInfo {
+                                    name: "my-project".into(),
+                                    full_path: "/tmp/my-project".into(),
+                                    highlight_positions: Vec::new(),
+                                },
+                                ThreadItemWorktreeInfo {
+                                    name: "feature-branch".into(),
+                                    full_path: "/tmp/feature-branch".into(),
+                                    highlight_positions: Vec::new(),
+                                },
+                            ])
                             .added(42)
                             .removed(17)
                             .timestamp("3w"),
@@ -566,8 +635,11 @@ impl Component for ThreadItem {
                         ThreadItem::new("ti-11", "Search in worktree name")
                             .icon(IconName::AiClaude)
                             .timestamp("3mo")
-                            .worktree("my-project-name")
-                            .worktree_highlight_positions(vec![3, 4, 5, 6, 7, 8, 9, 10, 11]),
+                            .worktrees(vec![ThreadItemWorktreeInfo {
+                                name: "my-project-name".into(),
+                                full_path: "/tmp/my-project-name".into(),
+                                highlight_positions: vec![3, 4, 5, 6, 7, 8, 9, 10, 11],
+                            }]),
                     )
                     .into_any_element(),
             ),
