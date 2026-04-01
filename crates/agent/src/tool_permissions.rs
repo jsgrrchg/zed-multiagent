@@ -565,7 +565,7 @@ mod tests {
     use gpui::px;
     use settings::{
         DefaultAgentView, DockPosition, FocusComposerFallback, FocusComposerRouting,
-        NotifyWhenAgentWaiting,
+        NotifyWhenAgentWaiting, PlaySoundWhenAgentDone,
     };
     use std::sync::Arc;
 
@@ -587,7 +587,7 @@ mod tests {
             default_view: DefaultAgentView::Thread,
             profiles: Default::default(),
             notify_when_agent_waiting: NotifyWhenAgentWaiting::default(),
-            play_sound_when_agent_done: false,
+            play_sound_when_agent_done: PlaySoundWhenAgentDone::default(),
             single_file_review: false,
             model_parameters: vec![],
             enable_feedback: false,
