@@ -1,11 +1,4 @@
-use std::sync::LazyLock;
-
 use crate::FeatureFlag;
-use release_channel::{RELEASE_CHANNEL, ReleaseChannel};
-
-static ZED_ENABLE_GIT_GRAPH: LazyLock<bool> = LazyLock::new(|| {
-    std::env::var("ZED_ENABLE_GIT_GRAPH").is_ok_and(|value| !value.is_empty() && value != "0")
-});
 
 pub struct NotebookFeatureFlag;
 
@@ -51,16 +44,6 @@ impl FeatureFlag for DiffReviewFeatureFlag {
 
     fn enabled_for_staff() -> bool {
         false
-    }
-}
-
-pub struct GitGraphFeatureFlag;
-
-impl FeatureFlag for GitGraphFeatureFlag {
-    const NAME: &'static str = "git-graph";
-
-    fn enabled_for_all() -> bool {
-        *RELEASE_CHANNEL == ReleaseChannel::Dev || *ZED_ENABLE_GIT_GRAPH
     }
 }
 
