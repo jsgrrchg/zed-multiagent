@@ -3,6 +3,7 @@ use crate::project_group_builder::ProjectGroupBuilder;
 use crate::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
 };
+use crate::{AcpThreadImportOnboarding, ThreadImportModal};
 use crate::{Agent, AgentPanel, AgentPanelEvent, DEFAULT_THREAD_TITLE, NewThread};
 use action_log::DiffStats;
 use agent::ThreadStore;
@@ -19,8 +20,8 @@ use gpui::{
 use menu::{
     Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
 };
-use project::Event as ProjectEvent;
 use project::git_store::linked_worktree_short_name;
+use project::{AgentRegistryStore, Event as ProjectEvent};
 use remote::RemoteConnectionOptions;
 use settings::Settings;
 use std::collections::{HashMap, HashSet};
@@ -2213,23 +2214,27 @@ impl Sidebar {
     }
 
     fn render_thread_list_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .p_1p5()
+        v_flex()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
+            .when(self.should_render_acp_import_onboarding(cx), |this| {
+                this.child(self.render_acp_import_onboarding(cx))
+            })
             .child(
-                Button::new("view-archive", "Archive")
-                    .full_width()
-                    .label_size(LabelSize::Small)
-                    .style(ButtonStyle::Outlined)
-                    .start_icon(
-                        Icon::new(IconName::Archive)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.show_archive(window, cx);
-                    })),
+                h_flex().p_1p5().child(
+                    Button::new("view-archive", "Archive")
+                        .full_width()
+                        .label_size(LabelSize::Small)
+                        .style(ButtonStyle::Outlined)
+                        .start_icon(
+                            Icon::new(IconName::Archive)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show_archive(window, cx);
+                        })),
+                ),
             )
     }
 
@@ -2273,6 +2278,89 @@ impl Sidebar {
         self.is_open
     }
 
+    fn active_workspace(&self, cx: &App) -> Option<Entity<Workspace>> {
+        self.multi_workspace.upgrade().and_then(|multi_workspace| {
+            multi_workspace
+                .read(cx)
+                .workspaces()
+                .get(multi_workspace.read(cx).active_workspace_index())
+                .cloned()
+        })
+    }
+
+    fn should_render_acp_import_onboarding(&self, cx: &App) -> bool {
+        self.active_workspace(cx).is_some_and(|workspace| {
+            workspace
+                .read(cx)
+                .project()
+                .read(cx)
+                .agent_server_store()
+                .read(cx)
+                .external_agents()
+                .next()
+                .is_some()
+        }) && !AcpThreadImportOnboarding::dismissed(cx)
+    }
+
+    fn show_thread_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active_workspace) = self.active_workspace(cx) else {
+            return;
+        };
+        let Some(agent_registry_store) = AgentRegistryStore::try_global(cx) else {
+            return;
+        };
+
+        let agent_server_store = active_workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .agent_server_store()
+            .clone();
+        let workspace_handle = active_workspace.downgrade();
+        let multi_workspace = self.multi_workspace.clone();
+
+        active_workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                ThreadImportModal::new(
+                    agent_server_store.clone(),
+                    agent_registry_store.clone(),
+                    workspace_handle.clone(),
+                    multi_workspace.clone(),
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+
+    fn render_acp_import_onboarding(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .p_1p5()
+            .gap_1()
+            .child(Label::new("Looking for ACP threads?").size(LabelSize::Small))
+            .child(
+                Label::new(
+                    "Import thread metadata from your ACP agents so those conversations appear in the sidebar.",
+                )
+                .size(LabelSize::Small)
+                .color(Color::Muted),
+            )
+            .child(
+                Button::new("import-acp-threads-sidebar", "Import ACP Threads")
+                    .full_width()
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .start_icon(
+                        Icon::new(IconName::ArrowDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_thread_import_modal(window, cx);
+                    })),
+            )
+    }
+
     fn show_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active_workspace) = self.multi_workspace.upgrade().and_then(|w| {
             w.read(cx)
@@ -2296,13 +2384,21 @@ impl Sidebar {
             .read(cx)
             .agent_server_store()
             .clone();
+        let Some(agent_registry_store) = AgentRegistryStore::try_global(cx) else {
+            return;
+        };
+        let workspace_handle = active_workspace.downgrade();
+        let multi_workspace = self.multi_workspace.clone();
 
         let archive_view = cx.new(|cx| {
             ThreadsArchiveView::new(
                 agent_connection_store,
                 agent_server_store,
+                agent_registry_store.downgrade(),
                 thread_store,
                 fs,
+                workspace_handle,
+                multi_workspace,
                 window,
                 cx,
             )

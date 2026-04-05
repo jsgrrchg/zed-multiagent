@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use crate::{Agent, agent_connection_store::AgentConnectionStore, thread_history::ThreadHistory};
+use crate::{
+    AcpThreadImportOnboarding, Agent, ThreadImportModal,
+    agent_connection_store::AgentConnectionStore, thread_history::ThreadHistory,
+};
 use acp_thread::AgentSessionInfo;
 use agent::ThreadStore;
 use chrono::{DateTime, Datelike as _, Local, NaiveDate, TimeDelta, Utc};
@@ -8,17 +11,18 @@ use editor::Editor;
 use fs::Fs;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ListState, Render,
-    SharedString, Subscription, Task, Window, list, prelude::*, px,
+    SharedString, Subscription, Task, WeakEntity, Window, list, prelude::*, px,
 };
 use itertools::Itertools as _;
 use menu::{Confirm, SelectFirst, SelectLast, SelectNext, SelectPrevious};
-use project::{AgentServerStore, ExternalAgentServerName};
+use project::{AgentRegistryStore, AgentServerStore, ExternalAgentServerName};
 use theme::ActiveTheme;
 use ui::{
     ButtonLike, CommonAnimationExt, ContextMenu, ContextMenuEntry, HighlightedLabel, ListItem,
     PopoverMenu, PopoverMenuHandle, Tab, TintColor, Tooltip, WithScrollbar, prelude::*,
 };
 use util::ResultExt as _;
+use workspace::{MultiWorkspace, Workspace};
 use zed_actions::editor::{MoveDown, MoveUp};
 
 #[derive(Clone)]
@@ -139,6 +143,7 @@ impl EventEmitter<ThreadsArchiveViewEvent> for ThreadsArchiveView {}
 pub struct ThreadsArchiveView {
     agent_connection_store: Entity<AgentConnectionStore>,
     agent_server_store: Entity<AgentServerStore>,
+    agent_registry_store: WeakEntity<AgentRegistryStore>,
     thread_store: Entity<ThreadStore>,
     fs: Arc<dyn Fs>,
     history: Option<Entity<ThreadHistory>>,
@@ -153,14 +158,19 @@ pub struct ThreadsArchiveView {
     selected_agent_menu: PopoverMenuHandle<ContextMenu>,
     _refresh_history_task: Task<()>,
     is_loading: bool,
+    workspace: WeakEntity<Workspace>,
+    multi_workspace: WeakEntity<MultiWorkspace>,
 }
 
 impl ThreadsArchiveView {
     pub fn new(
         agent_connection_store: Entity<AgentConnectionStore>,
         agent_server_store: Entity<AgentServerStore>,
+        agent_registry_store: WeakEntity<AgentRegistryStore>,
         thread_store: Entity<ThreadStore>,
         fs: Arc<dyn Fs>,
+        workspace: WeakEntity<Workspace>,
+        multi_workspace: WeakEntity<MultiWorkspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -182,6 +192,7 @@ impl ThreadsArchiveView {
         let mut this = Self {
             agent_connection_store,
             agent_server_store,
+            agent_registry_store,
             thread_store,
             fs,
             history: None,
@@ -196,6 +207,8 @@ impl ThreadsArchiveView {
             selected_agent_menu: PopoverMenuHandle::default(),
             _refresh_history_task: Task::ready(()),
             is_loading: true,
+            workspace,
+            multi_workspace,
         };
         this.set_selected_agent(Agent::NativeAgent, window, cx);
         this
@@ -317,6 +330,70 @@ impl ThreadsArchiveView {
             agent: self.selected_agent.clone(),
             session_info,
         });
+    }
+
+    fn should_offer_thread_import(&self, cx: &App) -> bool {
+        self.agent_server_store
+            .read(cx)
+            .external_agents()
+            .next()
+            .is_some()
+    }
+
+    fn show_thread_import_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let Some(agent_registry_store) = self.agent_registry_store.upgrade() else {
+            return;
+        };
+
+        let agent_server_store = self.agent_server_store.clone();
+        let workspace_handle = workspace.downgrade();
+        let multi_workspace = self.multi_workspace.clone();
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.toggle_modal(window, cx, |window, cx| {
+                ThreadImportModal::new(
+                    agent_server_store.clone(),
+                    agent_registry_store.clone(),
+                    workspace_handle.clone(),
+                    multi_workspace.clone(),
+                    window,
+                    cx,
+                )
+            });
+        });
+    }
+
+    fn render_import_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let description = (!AcpThreadImportOnboarding::dismissed(cx)).then_some(
+            "Import ACP threads into Zed's sidebar so you can reopen them from the same place as local threads.",
+        );
+
+        v_flex()
+            .w_full()
+            .p_1p5()
+            .gap_1()
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
+            .when_some(description, |this, text| {
+                this.child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
+            })
+            .child(
+                Button::new("import-acp-threads", "Import ACP Threads")
+                    .full_width()
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .start_icon(
+                        Icon::new(IconName::ArrowDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_thread_import_modal(window, cx);
+                    })),
+            )
     }
 
     fn is_selectable_item(&self, ix: usize) -> bool {
@@ -709,5 +786,8 @@ impl Render for ThreadsArchiveView {
             .bg(cx.theme().colors().surface_background)
             .child(self.render_header(cx))
             .child(content)
+            .when(self.should_offer_thread_import(cx), |this| {
+                this.child(self.render_import_footer(cx))
+            })
     }
 }
