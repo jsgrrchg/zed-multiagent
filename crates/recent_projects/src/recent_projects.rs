@@ -639,18 +639,6 @@ impl RecentProjects {
                         picker.update_matches(query, window, cx);
                     }
                 }
-                Some(ProjectPickerEntry::OpenProject(hit)) => {
-                    if let Some((workspace_id, ..)) =
-                        picker.delegate.workspaces.get(hit.candidate_id)
-                    {
-                        let workspace_id = *workspace_id;
-                        picker
-                            .delegate
-                            .remove_sibling_workspace(workspace_id, window, cx);
-                        let query = picker.query(cx);
-                        picker.update_matches(query, window, cx);
-                    }
-                }
                 Some(ProjectPickerEntry::RecentProject(_)) => {
                     picker.delegate.delete_recent_project(ix, window, cx);
                 }
@@ -1369,26 +1357,18 @@ impl PickerDelegate for RecentProjectsDelegate {
         let selected_entry = self.filtered_entries.get(self.selected_index);
 
         let secondary_footer_actions: Option<AnyElement> = match selected_entry {
-            Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::OpenProject(_)) => {
-                let label = if matches!(selected_entry, Some(ProjectPickerEntry::OpenFolder { .. }))
-                {
-                    "Remove Folder"
-                } else {
-                    "Remove from Window"
-                };
-                Some(
-                    Button::new("remove_selected", label)
-                        .key_binding(KeyBinding::for_action_in(
-                            &RemoveSelected,
-                            &focus_handle,
-                            cx,
-                        ))
-                        .on_click(|_, window, cx| {
-                            window.dispatch_action(RemoveSelected.boxed_clone(), cx)
-                        })
-                        .into_any_element(),
-                )
-            }
+            Some(ProjectPickerEntry::OpenFolder { .. }) => Some(
+                Button::new("remove_selected", "Remove Folder")
+                    .key_binding(KeyBinding::for_action_in(
+                        &RemoveSelected,
+                        &focus_handle,
+                        cx,
+                    ))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(RemoveSelected.boxed_clone(), cx)
+                    })
+                    .into_any_element(),
+            ),
             Some(ProjectPickerEntry::RecentProject(_)) => Some(
                 Button::new("delete_recent", "Delete")
                     .key_binding(KeyBinding::for_action_in(
