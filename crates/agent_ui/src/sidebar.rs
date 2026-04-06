@@ -607,6 +607,36 @@ impl Sidebar {
                     }
                 }
 
+                let has_workspace_at_canonical_path = group
+                    .workspaces
+                    .iter()
+                    .any(|workspace| workspace_path_list(workspace, cx) == path_list);
+
+                if !has_workspace_at_canonical_path {
+                    for meta in thread_store.read(cx).threads_for_paths(&path_list) {
+                        if !seen_session_ids.insert(meta.id.clone()) {
+                            continue;
+                        }
+
+                        threads.push(ThreadEntry {
+                            agent: Agent::NativeAgent,
+                            session_info: meta.into(),
+                            icon: IconName::ZedAgent,
+                            icon_from_external_svg: None,
+                            status: AgentThreadStatus::default(),
+                            workspace: ThreadEntryWorkspace::Open(representative_workspace.clone()),
+                            is_live: false,
+                            is_background: false,
+                            highlight_positions: Vec::new(),
+                            worktrees: worktree_info_from_thread_paths(
+                                &meta.folder_paths,
+                                &project_groups,
+                            ),
+                            diff_stats: DiffStats::default(),
+                        });
+                    }
+                }
+
                 let linked_worktree_path_lists = group
                     .workspaces
                     .iter()
@@ -4810,6 +4840,7 @@ mod tests {
                     path: std::path::PathBuf::from("/wt/rosewood"),
                     ref_name: "refs/heads/rosewood".into(),
                     sha: "abc".into(),
+                    is_main: false,
                 });
             })
             .unwrap();
@@ -4871,6 +4902,7 @@ mod tests {
                     path: std::path::PathBuf::from("/wt/rosewood"),
                     ref_name: "refs/heads/rosewood".into(),
                     sha: "abc".into(),
+                    is_main: false,
                 });
             })
             .unwrap();
@@ -4969,11 +5001,13 @@ mod tests {
                 path: std::path::PathBuf::from("/wt-feature-a"),
                 ref_name: "refs/heads/feature-a".into(),
                 sha: "aaa".into(),
+                is_main: false,
             });
             state.worktrees.push(git::repository::Worktree {
                 path: std::path::PathBuf::from("/wt-feature-b"),
                 ref_name: "refs/heads/feature-b".into(),
                 sha: "bbb".into(),
+                is_main: false,
             });
         })
         .unwrap();
@@ -5090,6 +5124,7 @@ mod tests {
                         )),
                         ref_name: format!("refs/heads/{branch}").into(),
                         sha: "aaa".into(),
+                        is_main: false,
                     });
                 }
             })
@@ -5187,6 +5222,7 @@ mod tests {
                     path: std::path::PathBuf::from(format!("/worktrees/{repo}/olivetti/{repo}")),
                     ref_name: "refs/heads/olivetti".into(),
                     sha: "aaa".into(),
+                    is_main: false,
                 });
             })
             .unwrap();
@@ -5266,6 +5302,7 @@ mod tests {
                 path: std::path::PathBuf::from("/wt-feature-a"),
                 ref_name: "refs/heads/feature-a".into(),
                 sha: "aaa".into(),
+                is_main: false,
             });
         })
         .unwrap();
@@ -5368,6 +5405,7 @@ mod tests {
                 path: std::path::PathBuf::from("/wt-feature-a"),
                 ref_name: "refs/heads/feature-a".into(),
                 sha: "aaa".into(),
+                is_main: false,
             });
         })
         .unwrap();
@@ -5525,6 +5563,7 @@ mod tests {
                 path: std::path::PathBuf::from("/wt-feature-a"),
                 ref_name: "refs/heads/feature-a".into(),
                 sha: "aaa".into(),
+                is_main: false,
             });
         })
         .unwrap();
@@ -6044,6 +6083,7 @@ mod tests {
                 path: std::path::PathBuf::from("/wt-feature-a"),
                 ref_name: "refs/heads/feature-a".into(),
                 sha: "aaa".into(),
+                is_main: false,
             });
         })
         .unwrap();
@@ -6083,6 +6123,80 @@ mod tests {
                 "v [other, project]",
                 "  [+ New Thread]",
             ]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_linked_worktree_workspace_shows_main_worktree_threads(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        fs.insert_tree(
+            "/project",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "feature-a": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/feature-a",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/wt-feature-a",
+            serde_json::json!({
+                ".git": "gitdir: /project/.git/worktrees/feature-a",
+                "src": {},
+            }),
+        )
+        .await;
+
+        fs.with_git_state(std::path::Path::new("/project/.git"), false, |state| {
+            state.worktrees.push(git::repository::Worktree {
+                path: std::path::PathBuf::from("/wt-feature-a"),
+                ref_name: "refs/heads/feature-a".into(),
+                sha: "abc".into(),
+                is_main: false,
+            });
+        })
+        .unwrap();
+
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let project = project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+
+        let main_paths = PathList::new(&[std::path::PathBuf::from("/project")]);
+        save_named_thread("main-thread", "Main Repo Thread", &main_paths, cx).await;
+
+        let worktree_paths = PathList::new(&[std::path::PathBuf::from("/wt-feature-a")]);
+        save_named_thread("wt-thread", "Worktree Thread", &worktree_paths, cx).await;
+
+        multi_workspace.update_in(cx, |_, _window, cx| cx.notify());
+        cx.run_until_parked();
+
+        let entries = visible_entries_as_strings(&sidebar, cx);
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.contains("Main Repo Thread")),
+            "expected main repo thread to be visible in linked worktree workspace, got: {entries:?}"
+        );
+        assert!(
+            entries
+                .iter()
+                .any(|entry| entry.contains("Worktree Thread")),
+            "expected worktree thread to be visible in linked worktree workspace, got: {entries:?}"
         );
     }
 }
