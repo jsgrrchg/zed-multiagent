@@ -1,5 +1,6 @@
 use crate::DEFAULT_THREAD_TITLE;
 use std::cell::RefCell;
+use std::ops::RangeInclusive;
 
 use acp_thread::{ContentBlock, PlanEntry};
 use cloud_api_types::{SubmitAgentThreadFeedbackBody, SubmitAgentThreadFeedbackCommentsBody};
@@ -12,6 +13,7 @@ use language_model::{LanguageModelEffortLevel, Speed};
 use project::ProjectItem;
 use settings::{ThinkingBlockDisplay, update_settings_file};
 use ui::{ButtonLike, SplitButton, SplitButtonStyle, Tab};
+use workspace::ItemHandle;
 use workspace::SERIALIZATION_THROTTLE_TIME;
 
 use super::*;
@@ -8923,80 +8925,63 @@ pub(crate) fn open_link(
     };
 
     if let Some(mention) = MentionUri::parse(&url, workspace.read(cx).path_style(cx)).log_err() {
-        workspace.update(cx, |workspace, cx| match mention {
-            MentionUri::File { abs_path } => {
-                let project = workspace.project();
-                let Some(path) =
-                    project.update(cx, |project, cx| project.find_project_path(abs_path, cx))
-                else {
-                    return;
-                };
+        if open_mention_link(mention, &workspace, window, cx) {
+            return;
+        }
+    } else if let Some((abs_path, line_range)) = parse_absolute_path_link(&url) {
+        if open_absolute_path(&workspace, abs_path, line_range, window, cx) {
+            return;
+        }
+    }
 
-                workspace
-                    .open_path(path, None, true, window, cx)
-                    .detach_and_log_err(cx);
-            }
-            MentionUri::PastedImage => {}
-            MentionUri::Directory { abs_path } => {
-                let project = workspace.project();
-                let Some(entry_id) = project.update(cx, |project, cx| {
-                    let path = project.find_project_path(abs_path, cx)?;
-                    project.entry_for_path(&path, cx).map(|entry| entry.id)
-                }) else {
-                    return;
-                };
+    cx.open_url(&url);
+}
 
-                project.update(cx, |_, cx| {
-                    cx.emit(project::Event::RevealInProjectPanel(entry_id));
-                });
-            }
-            MentionUri::Symbol {
-                abs_path: path,
-                line_range,
-                ..
-            }
-            | MentionUri::Selection {
-                abs_path: Some(path),
-                line_range,
-            } => {
-                let project = workspace.project();
-                let Some(path) =
-                    project.update(cx, |project, cx| project.find_project_path(path, cx))
-                else {
-                    return;
-                };
+fn open_mention_link(
+    mention: MentionUri,
+    workspace: &Entity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    match mention {
+        MentionUri::File { abs_path } => open_absolute_path(workspace, abs_path, None, window, cx),
+        MentionUri::PastedImage => true,
+        MentionUri::Directory { abs_path } => workspace.update(cx, |workspace, cx| {
+            let project = workspace.project();
+            let Some(entry_id) = project.update(cx, |project, cx| {
+                let path = project.find_project_path(abs_path, cx)?;
+                project.entry_for_path(&path, cx).map(|entry| entry.id)
+            }) else {
+                return false;
+            };
 
-                let item = workspace.open_path(path, None, true, window, cx);
-                window
-                    .spawn(cx, async move |cx| {
-                        let Some(editor) = item.await?.downcast::<Editor>() else {
-                            return Ok(());
-                        };
-                        let range =
-                            Point::new(*line_range.start(), 0)..Point::new(*line_range.start(), 0);
-                        editor
-                            .update_in(cx, |editor, window, cx| {
-                                editor.change_selections(
-                                    SelectionEffects::scroll(Autoscroll::center()),
-                                    window,
-                                    cx,
-                                    |s| s.select_ranges(vec![range]),
-                                );
-                            })
-                            .ok();
-                        anyhow::Ok(())
-                    })
-                    .detach_and_log_err(cx);
-            }
-            MentionUri::Selection { abs_path: None, .. } => {}
-            MentionUri::Thread { id, name } => {
+            project.update(cx, |_, cx| {
+                cx.emit(project::Event::RevealInProjectPanel(entry_id));
+            });
+            true
+        }),
+        MentionUri::Symbol {
+            abs_path,
+            line_range,
+            ..
+        }
+        | MentionUri::Selection {
+            abs_path: Some(abs_path),
+            line_range,
+        } => open_absolute_path(workspace, abs_path, Some(line_range), window, cx),
+        MentionUri::Selection { abs_path: None, .. } => true,
+        MentionUri::Thread { id, name } => {
+            workspace.update(cx, |workspace, cx| {
                 if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                     panel.update(cx, |panel, cx| {
                         panel.open_thread(id, None, Some(name.into()), window, cx)
                     });
                 }
-            }
-            MentionUri::TextThread { path, .. } => {
+            });
+            true
+        }
+        MentionUri::TextThread { path, .. } => {
+            workspace.update(cx, |workspace, cx| {
                 if let Some(panel) = workspace.panel::<AgentPanel>(cx) {
                     panel.update(cx, |panel, cx| {
                         panel
@@ -9004,27 +8989,265 @@ pub(crate) fn open_link(
                             .detach_and_log_err(cx);
                     });
                 }
-            }
-            MentionUri::Rule { id, .. } => {
-                let PromptId::User { uuid } = id else {
-                    return;
-                };
-                window.dispatch_action(
-                    Box::new(OpenRulesLibrary {
-                        prompt_to_select: Some(uuid.0),
-                    }),
-                    cx,
-                )
-            }
-            MentionUri::Fetch { url } => {
-                cx.open_url(url.as_str());
-            }
-            MentionUri::Diagnostics { .. } => {}
-            MentionUri::TerminalSelection { .. } => {}
-            MentionUri::GitDiff { .. } => {}
-            MentionUri::MergeConflict { .. } => {}
+            });
+            true
+        }
+        MentionUri::Rule { id, .. } => {
+            let PromptId::User { uuid } = id else {
+                return true;
+            };
+            window.dispatch_action(
+                Box::new(OpenRulesLibrary {
+                    prompt_to_select: Some(uuid.0),
+                }),
+                cx,
+            );
+            true
+        }
+        MentionUri::Fetch { url } => {
+            cx.open_url(url.as_str());
+            true
+        }
+        MentionUri::Diagnostics { .. }
+        | MentionUri::TerminalSelection { .. }
+        | MentionUri::GitDiff { .. }
+        | MentionUri::MergeConflict { .. } => true,
+    }
+}
+
+fn parse_absolute_path_link(url: &str) -> Option<(PathBuf, Option<RangeInclusive<u32>>)> {
+    let url = url.trim();
+    let (path, line_range) = match url.rsplit_once('#') {
+        Some((path, fragment)) => match parse_line_fragment(fragment) {
+            Some(line_range) => (path, Some(line_range)),
+            None => (url, None),
+        },
+        None => (url, None),
+    };
+
+    let path = PathBuf::from(path);
+    path.is_absolute().then_some((path, line_range))
+}
+
+fn parse_line_fragment(fragment: &str) -> Option<RangeInclusive<u32>> {
+    fn parse_line_number(part: &str) -> Option<u32> {
+        part.trim()
+            .trim_start_matches(['L', 'l'])
+            .split(':')
+            .next()?
+            .parse::<u32>()
+            .ok()?
+            .checked_sub(1)
+    }
+
+    let fragment = fragment.trim();
+    let (start, end) = match fragment.split_once('-') {
+        Some((start, end)) => (parse_line_number(start)?, parse_line_number(end)?),
+        None => {
+            let line = parse_line_number(fragment)?;
+            (line, line)
+        }
+    };
+
+    Some(start..=end)
+}
+
+fn open_absolute_path(
+    workspace: &Entity<Workspace>,
+    abs_path: PathBuf,
+    line_range: Option<RangeInclusive<u32>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    if let Some(open_task) = workspace.update(cx, |workspace, cx| {
+        let project = workspace.project();
+        let project_path = project.update(cx, |project, cx| {
+            project.find_project_path(abs_path.as_path(), cx)
+        });
+        project_path.map(|project_path| workspace.open_path(project_path, None, true, window, cx))
+    }) {
+        open_task_at_line(open_task, line_range, window, cx);
+        return true;
+    }
+
+    let project = workspace.read(cx).project().clone();
+    let project_path_task = Workspace::project_path_for_path(project, abs_path.as_path(), true, cx);
+    let workspace = workspace.clone();
+    let open_task = window.spawn(cx, async move |cx| {
+        let (_, project_path) = project_path_task.await?;
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(project_path, None, true, window, cx)
+            })?
+            .await
+    });
+    open_task_at_line(open_task, line_range, window, cx);
+    true
+}
+
+fn open_task_at_line(
+    open_task: Task<anyhow::Result<Box<dyn ItemHandle>>>,
+    line_range: Option<RangeInclusive<u32>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(line_range) = line_range else {
+        open_task.detach_and_log_err(cx);
+        return;
+    };
+
+    window
+        .spawn(cx, async move |cx| {
+            let Some(editor) = open_task.await?.downcast::<Editor>() else {
+                return Ok(());
+            };
+            let range = Point::new(*line_range.start(), 0)..Point::new(*line_range.start(), 0);
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    editor.change_selections(
+                        SelectionEffects::scroll(Autoscroll::center()),
+                        window,
+                        cx,
+                        |s| s.select_ranges(vec![range]),
+                    );
+                })
+                .ok();
+            anyhow::Ok(())
         })
-    } else {
-        cx.open_url(&url);
+        .detach_and_log_err(cx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::init_test;
+    use gpui::TestAppContext;
+    use project::{FakeFs, Project};
+    use serde_json::json;
+    use util::path;
+
+    #[test]
+    fn test_parse_absolute_path_link_supports_ranges_and_spaces() {
+        let (path, line_range) =
+            parse_absolute_path_link("/tmp/Official Fork docs/thread_view.rs#L10-L20").unwrap();
+
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/Official Fork docs/thread_view.rs")
+        );
+        assert_eq!(line_range, Some(9..=19));
+    }
+
+    #[test]
+    fn test_parse_absolute_path_link_rejects_relative_paths() {
+        assert_eq!(parse_absolute_path_link("thread_view.rs#L10"), None);
+    }
+
+    #[gpui::test]
+    async fn test_open_link_opens_absolute_project_path(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                "src": {
+                    "main.rs": "line one\nline two\n"
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let workspace_handle = workspace.downgrade();
+        let link = format!("{}#L2", Path::new(path!("/project/src/main.rs")).display());
+
+        window
+            .update(cx, |_, window, cx| {
+                open_link(link.into(), &workspace_handle, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.opened_url(), None);
+
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .downcast::<Editor>()
+                .unwrap()
+        });
+        editor.update(cx, |editor, cx| {
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .range(),
+                Point::new(1, 0)..Point::new(1, 0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_link_opens_absolute_path_outside_project(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                "src": {
+                    "main.rs": "project file\n"
+                }
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/outside",
+            json!({
+                "note.rs": "outside one\noutside two\n"
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let workspace_handle = workspace.downgrade();
+        let link = format!("{}#L2", Path::new(path!("/outside/note.rs")).display());
+
+        window
+            .update(cx, |_, window, cx| {
+                open_link(link.into(), &workspace_handle, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.opened_url(), None);
+
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .downcast::<Editor>()
+                .unwrap()
+        });
+        editor.update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "outside one\noutside two\n");
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .range(),
+                Point::new(1, 0)..Point::new(1, 0)
+            );
+        });
     }
 }
