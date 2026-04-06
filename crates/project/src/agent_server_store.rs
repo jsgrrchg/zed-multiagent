@@ -440,7 +440,7 @@ impl AgentServerStore {
         // from any active connection so we can preserve it or trigger a
         // reconnect when the version changes.
         let mut old_versioned_agents: HashMap<
-            AgentId,
+            ExternalAgentServerName,
             (SharedString, watch::Sender<Option<String>>),
         > = HashMap::default();
         for (name, mut entry) in self.external_agents.drain() {
@@ -588,7 +588,7 @@ impl AgentServerStore {
             };
 
             if new_version != &old_version {
-                tx.send(Some(new_version.to_string())).ok();
+                let _ = tx.send(Some(new_version.to_string()));
             } else {
                 entry.server.set_new_version_available_tx(tx);
             }
@@ -2078,7 +2078,7 @@ mod tests {
         store.read_with(cx, |store, _| {
             let entry = store
                 .external_agents
-                .get(&AgentId::new("test-agent"))
+                .get(&ExternalAgentServerName::from("test-agent"))
                 .expect("agent should be registered");
             assert_eq!(
                 entry.server.version().map(|v| v.to_string()),
@@ -2091,7 +2091,7 @@ mod tests {
         store.update(cx, |store, _| {
             let entry = store
                 .external_agents
-                .get_mut(&AgentId::new("test-agent"))
+                .get_mut(&ExternalAgentServerName::from("test-agent"))
                 .expect("agent should be registered");
             entry.server.set_new_version_available_tx(tx);
         });
@@ -2117,7 +2117,7 @@ mod tests {
         store.update(cx, |store, _| {
             let entry = store
                 .external_agents
-                .get_mut(&AgentId::new("test-agent"))
+                .get_mut(&ExternalAgentServerName::from("test-agent"))
                 .expect("agent should be registered");
             entry.server.set_new_version_available_tx(tx);
         });
@@ -2135,7 +2135,7 @@ mod tests {
         store.update(cx, |store, _| {
             let entry = store
                 .external_agents
-                .get_mut(&AgentId::new("test-agent"))
+                .get_mut(&ExternalAgentServerName::from("test-agent"))
                 .expect("agent should be registered");
             assert!(
                 entry.server.take_new_version_available_tx().is_some(),
@@ -2176,13 +2176,13 @@ mod tests {
         store.update(cx, |store, _| {
             store
                 .external_agents
-                .get_mut(&AgentId::new("agent-a"))
+                .get_mut(&ExternalAgentServerName::from("agent-a"))
                 .expect("agent-a should be registered")
                 .server
                 .set_new_version_available_tx(tx_a);
             store
                 .external_agents
-                .get_mut(&AgentId::new("agent-b"))
+                .get_mut(&ExternalAgentServerName::from("agent-b"))
                 .expect("agent-b should be registered")
                 .server
                 .set_new_version_available_tx(tx_b);
@@ -2211,7 +2211,7 @@ mod tests {
             assert!(
                 store
                     .external_agents
-                    .get_mut(&AgentId::new("agent-b"))
+                    .get_mut(&ExternalAgentServerName::from("agent-b"))
                     .expect("agent-b should be registered")
                     .server
                     .take_new_version_available_tx()
