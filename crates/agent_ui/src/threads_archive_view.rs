@@ -315,6 +315,13 @@ impl ThreadsArchiveView {
         });
     }
 
+    pub fn is_filter_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.filter_editor
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
+    }
+
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_filter_editor_text(window, cx);
         cx.emit(ThreadsArchiveViewEvent::Close);
