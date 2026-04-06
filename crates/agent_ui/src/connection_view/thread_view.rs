@@ -9044,7 +9044,7 @@ fn open_mention_link(
 ) -> bool {
     match mention {
         MentionUri::File { abs_path } => open_absolute_path(workspace, abs_path, None, window, cx),
-        MentionUri::PastedImage => true,
+        MentionUri::PastedImage { .. } => true,
         MentionUri::Directory { abs_path } => workspace.update(cx, |workspace, cx| {
             let project = workspace.project();
             let Some(entry_id) = project.update(cx, |project, cx| {
