@@ -34,8 +34,8 @@ use ui::{
 use util::ResultExt as _;
 use util::path_list::PathList;
 use workspace::{
-    MoveWorkspaceToNewWindow, MultiWorkspace, MultiWorkspaceEvent, ToggleWorkspaceSidebar,
-    Workspace, multi_workspace_enabled,
+    MoveWorkspaceToNewWindow, MultiWorkspace, MultiWorkspaceEvent, Sidebar as WorkspaceSidebar,
+    ToggleWorkspaceSidebar, Workspace, multi_workspace_enabled,
 };
 use zed_actions::editor::{MoveDown, MoveUp};
 
@@ -2471,7 +2471,15 @@ impl Sidebar {
             return;
         }
         self.is_open = open;
-        workspace::set_workspace_sidebar_open(self.window_id.window_id(), self.is_open, cx);
+        if let Some(multi_workspace) = self.multi_workspace.upgrade() {
+            multi_workspace
+                .update(cx, |multi_workspace, cx| {
+                    multi_workspace.set_sidebar_open_state(open, cx);
+                })
+                .ok();
+        } else {
+            workspace::set_workspace_sidebar_open(self.window_id.window_id(), self.is_open, cx);
+        }
         cx.notify();
         if let Some(key) = self.persistence_key {
             let is_open = self.is_open;
@@ -2521,6 +2529,21 @@ impl Sidebar {
     }
 
     pub fn has_notifications(&self, _cx: &App) -> bool {
+        !self.contents.notified_threads.is_empty()
+    }
+}
+
+impl WorkspaceSidebar for Sidebar {
+    fn width(&self, _cx: &App) -> Pixels {
+        self.width
+    }
+
+    fn set_width(&mut self, width: Option<Pixels>, cx: &mut Context<Self>) {
+        self.width = width.unwrap_or(DEFAULT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH);
+        cx.notify();
+    }
+
+    fn has_notifications(&self, _cx: &App) -> bool {
         !self.contents.notified_threads.is_empty()
     }
 }
