@@ -3973,36 +3973,29 @@ mod tests {
         let result = parse_worktrees_from_str(input);
         assert_eq!(result.len(), 2);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
-        assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
+        assert_eq!(result[0].ref_name.as_ref(), "refs/heads/main");
         assert!(result[0].is_main);
         assert_eq!(result[1].path, PathBuf::from("/home/user/project-wt"));
-        assert_eq!(result[1].ref_name, Some("refs/heads/feature".into()));
+        assert_eq!(result[1].ref_name.as_ref(), "refs/heads/feature");
         assert!(!result[1].is_main);
 
         // Detached HEAD entry (should be skipped since ref_name won't parse)
         let input = "worktree /home/user/project\nHEAD abc123\nbranch refs/heads/main\n\n\
                       worktree /home/user/detached\nHEAD def456\ndetached\n\n";
         let result = parse_worktrees_from_str(input);
-        assert_eq!(result.len(), 2);
+        assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
-        assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
+        assert_eq!(result[0].ref_name.as_ref(), "refs/heads/main");
         assert!(result[0].is_main);
-        assert_eq!(result[1].path, PathBuf::from("/home/user/detached"));
-        assert_eq!(result[1].ref_name, None);
-        assert_eq!(result[1].sha.as_ref(), "def456");
-        assert!(!result[1].is_main);
 
         // Bare repo entry (should be skipped)
         let input = "worktree /home/user/bare.git\nHEAD abc123\nbare\n\n\
                       worktree /home/user/project\nHEAD def456\nbranch refs/heads/main\n\n";
         let result = parse_worktrees_from_str(input);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].path, PathBuf::from("/home/user/bare.git"));
-        assert_eq!(result[0].ref_name, None);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
+        assert_eq!(result[0].ref_name.as_ref(), "refs/heads/main");
         assert!(result[0].is_main);
-        assert_eq!(result[1].path, PathBuf::from("/home/user/project"));
-        assert_eq!(result[1].ref_name, Some("refs/heads/main".into()));
-        assert!(!result[1].is_main);
 
         // Extra porcelain lines (locked, prunable) should be ignored
         let input = "worktree /home/user/project\nHEAD abc123\nbranch refs/heads/main\n\n\
@@ -4011,16 +4004,13 @@ mod tests {
         let result = parse_worktrees_from_str(input);
         assert_eq!(result.len(), 3);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
-        assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
+        assert_eq!(result[0].ref_name.as_ref(), "refs/heads/main");
         assert!(result[0].is_main);
         assert_eq!(result[1].path, PathBuf::from("/home/user/locked-wt"));
-        assert_eq!(result[1].ref_name, Some("refs/heads/locked-branch".into()));
+        assert_eq!(result[1].ref_name.as_ref(), "refs/heads/locked-branch");
         assert!(!result[1].is_main);
         assert_eq!(result[2].path, PathBuf::from("/home/user/prunable-wt"));
-        assert_eq!(
-            result[2].ref_name,
-            Some("refs/heads/prunable-branch".into())
-        );
+        assert_eq!(result[2].ref_name.as_ref(), "refs/heads/prunable-branch");
         assert!(!result[2].is_main);
 
         // Leading/trailing whitespace on lines should be tolerated
@@ -4030,7 +4020,7 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
         assert_eq!(result[0].sha.as_ref(), "abc123");
-        assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
+        assert_eq!(result[0].ref_name.as_ref(), "refs/heads/main");
         assert!(result[0].is_main);
 
         // Windows-style line endings should be handled
@@ -4039,7 +4029,7 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
         assert_eq!(result[0].sha.as_ref(), "abc123");
-        assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
+        assert_eq!(result[0].ref_name.as_ref(), "refs/heads/main");
         assert!(result[0].is_main);
     }
 

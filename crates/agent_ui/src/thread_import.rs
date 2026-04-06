@@ -297,7 +297,7 @@ impl ModalView for ThreadImportModal {}
 impl Render for ThreadImportModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_agents = !self.agent_entries.is_empty();
-        let disabled_import_thread = self.is_importing
+        let _disabled_import_thread = self.is_importing
             || !has_agents
             || self.unchecked_agents.len() == self.agent_entries.len();
 

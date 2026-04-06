@@ -22,7 +22,7 @@ use settings::{LanguageModelProviderSetting, LanguageModelSelection};
 
 use feature_flags::{AgentV2FeatureFlag, FeatureFlagAppExt as _};
 use zed_actions::agent::{
-    AddSelectionToThread, ConflictContent, ReauthenticateAgent, ResolveConflictedFilesWithAgent,
+    ConflictContent, ReauthenticateAgent, ResolveConflictedFilesWithAgent,
     ResolveConflictsWithAgent, ReviewBranchDiff,
 };
 
@@ -102,6 +102,30 @@ use zed_actions::{
 
 const AGENT_PANEL_KEY: &str = "agent_panel";
 const RECENTLY_UPDATED_MENU_LIMIT: usize = 6;
+const LAST_USED_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
+
+#[derive(Serialize, Deserialize)]
+struct LastUsedAgent {
+    agent_type: AgentType,
+}
+
+fn read_global_last_used_agent_type() -> Option<AgentType> {
+    KEY_VALUE_STORE
+        .read_kvp(LAST_USED_AGENT_KEY)
+        .log_err()
+        .flatten()
+        .and_then(|json| serde_json::from_str::<LastUsedAgent>(&json).log_err())
+        .map(|entry| entry.agent_type)
+}
+
+async fn write_global_last_used_agent_type(agent_type: AgentType) {
+    if let Some(json) = serde_json::to_string(&LastUsedAgent { agent_type }).log_err() {
+        KEY_VALUE_STORE
+            .write_kvp(LAST_USED_AGENT_KEY.to_string(), json)
+            .await
+            .log_err();
+    }
+}
 
 actions!(agent_panel, [SplitLeft, SplitRight, SplitUp, SplitDown]);
 
@@ -2487,6 +2511,101 @@ impl AgentPanel {
         }));
     }
 
+    async fn can_restore_serialized_session(
+        workspace: &WeakEntity<Workspace>,
+        agent_type: &AgentType,
+        session_id: &acp::SessionId,
+        cx: &mut AsyncWindowContext,
+    ) -> bool {
+        if agent_type.is_native() {
+            let load_result = cx.update(|_window, cx| {
+                let thread_store = ThreadStore::global(cx);
+                thread_store.update(cx, |store, cx| store.load_thread(session_id.clone(), cx))
+            });
+
+            return match load_result {
+                Ok(task) => task.await.ok().flatten().is_some(),
+                Err(_) => false,
+            };
+        }
+
+        let Some(agent) = Self::agent_from_type(agent_type) else {
+            return false;
+        };
+
+        let Some(thread_store) = cx
+            .update(|_window, cx| ThreadStore::try_global(cx))
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+
+        let Ok((project, fs, agent_server_store)) = workspace.read_with(cx, |workspace, cx| {
+            (
+                workspace.project().clone(),
+                workspace.app_state().fs.clone(),
+                workspace.project().read(cx).agent_server_store().clone(),
+            )
+        }) else {
+            return false;
+        };
+
+        let server = agent.server(fs, thread_store);
+        let connect_task = cx.update(|_window, cx| {
+            server.connect(
+                agent_servers::AgentServerDelegate::new(agent_server_store, None),
+                project,
+                cx,
+            )
+        });
+
+        let Ok(connection) = (match connect_task {
+            Ok(task) => task.await,
+            Err(_) => return false,
+        }) else {
+            return false;
+        };
+
+        let Some(session_list) = cx
+            .update(|_window, cx| connection.session_list(cx))
+            .ok()
+            .flatten()
+        else {
+            return false;
+        };
+
+        let mut cursor = None;
+        loop {
+            let request = acp_thread::AgentSessionListRequest {
+                cursor: cursor.clone(),
+                ..Default::default()
+            };
+            let list_task = cx.update(|_window, cx| session_list.list_sessions(request, cx));
+            let Ok(response) = (match list_task {
+                Ok(task) => task.await,
+                Err(_) => return false,
+            }) else {
+                return false;
+            };
+
+            if response
+                .sessions
+                .iter()
+                .any(|session| &session.session_id == session_id)
+            {
+                return true;
+            }
+
+            match response.next_cursor {
+                Some(next_cursor) if cursor.as_ref() != Some(&next_cursor) => {
+                    cursor = Some(next_cursor);
+                }
+                _ => return false,
+            }
+        }
+    }
+
     pub fn load(
         workspace: WeakEntity<Workspace>,
         prompt_builder: Arc<PromptBuilder>,
@@ -2503,11 +2622,14 @@ impl AgentPanel {
                 .ok()
                 .flatten();
 
-            let serialized_panel = cx
+            let (serialized_panel, global_last_used_agent_type) = cx
                 .background_spawn(async move {
-                    workspace_id
-                        .and_then(read_serialized_panel)
-                        .or_else(read_legacy_serialized_panel)
+                    (
+                        workspace_id
+                            .and_then(read_serialized_panel)
+                            .or_else(read_legacy_serialized_panel),
+                        read_global_last_used_agent_type(),
+                    )
                 })
                 .await;
 
@@ -2535,22 +2657,14 @@ impl AgentPanel {
                 if let Some(items) = serialized_panel.items.clone() {
                     let mut valid_keys = HashSet::default();
                     for tab in collect_serialized_tabs(&items) {
-                        let should_restore = if tab.agent_type.is_native() {
-                            let session_id = acp::SessionId::new(tab.session_id.clone());
-                            let load_result = cx.update(|_window, cx| {
-                                let thread_store = ThreadStore::global(cx);
-                                thread_store
-                                    .update(cx, |store, cx| store.load_thread(session_id, cx))
-                            });
-
-                            if let Ok(task) = load_result {
-                                task.await.ok().flatten().is_some()
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        };
+                        let session_id = acp::SessionId::new(tab.session_id.clone());
+                        let should_restore = Self::can_restore_serialized_session(
+                            &workspace,
+                            &tab.agent_type,
+                            &session_id,
+                            cx,
+                        )
+                        .await;
 
                         if should_restore {
                             valid_keys.insert(SerializedAgentSessionKey {
@@ -2559,7 +2673,7 @@ impl AgentPanel {
                             });
                         } else {
                             log::warn!(
-                                "serialized tab {} not found in database, skipping restoration",
+                                "serialized tab {} could not be restored, skipping restoration",
                                 tab.session_id
                             );
                         }
@@ -2573,28 +2687,20 @@ impl AgentPanel {
 
                 if !has_authoritative_panel_items {
                     for tab in &serialized_panel.open_agent_tabs {
-                        let should_restore = if tab.agent_type.is_native() {
-                            let session_id = acp::SessionId::new(tab.session_id.clone());
-                            let load_result = cx.update(|_window, cx| {
-                                let thread_store = ThreadStore::global(cx);
-                                thread_store
-                                    .update(cx, |store, cx| store.load_thread(session_id, cx))
-                            });
-
-                            if let Ok(task) = load_result {
-                                task.await.ok().flatten().is_some()
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        };
+                        let session_id = acp::SessionId::new(tab.session_id.clone());
+                        let should_restore = Self::can_restore_serialized_session(
+                            &workspace,
+                            &tab.agent_type,
+                            &session_id,
+                            cx,
+                        )
+                        .await;
 
                         if should_restore {
                             restored_agent_tabs.push(tab.clone());
                         } else {
                             log::warn!(
-                                "serialized tab {} not found in database, skipping restoration",
+                                "serialized tab {} could not be restored, skipping restoration",
                                 tab.session_id
                             );
                         }
@@ -2612,30 +2718,22 @@ impl AgentPanel {
                         last_active_thread = if let Some(thread_info) =
                             serialized_panel.last_active_thread.clone()
                         {
-                            if thread_info.agent_type.is_native() {
-                                let session_id =
-                                    acp::SessionId::new(thread_info.session_id.clone());
-                                let load_result = cx.update(|_window, cx| {
-                                    let thread_store = ThreadStore::global(cx);
-                                    thread_store
-                                        .update(cx, |store, cx| store.load_thread(session_id, cx))
-                                });
-                                let thread_exists = if let Ok(task) = load_result {
-                                    task.await.ok().flatten().is_some()
-                                } else {
-                                    false
-                                };
-                                if thread_exists {
-                                    Some(thread_info)
-                                } else {
-                                    log::warn!(
-                                        "last active thread {} not found in database, skipping restoration",
-                                        thread_info.session_id
-                                    );
-                                    None
-                                }
-                            } else {
+                            let session_id = acp::SessionId::new(thread_info.session_id.clone());
+                            if Self::can_restore_serialized_session(
+                                &workspace,
+                                &thread_info.agent_type,
+                                &session_id,
+                                cx,
+                            )
+                            .await
+                            {
                                 Some(thread_info)
+                            } else {
+                                log::warn!(
+                                    "last active thread {} could not be restored, skipping restoration",
+                                    thread_info.session_id
+                                );
+                                None
                             }
                         } else {
                             None
@@ -2648,11 +2746,19 @@ impl AgentPanel {
                 let panel =
                     cx.new(|cx| Self::new(workspace, text_thread_store, prompt_store, window, cx));
 
-                if let Some(serialized_panel) = &serialized_panel {
-                    panel.update(cx, |panel, cx| {
+                panel.update(cx, |panel, cx| {
+                    let global_fallback = global_last_used_agent_type
+                        .clone()
+                        .filter(|agent_type| {
+                            !panel.project.read(cx).is_via_collab() || agent_type.is_native()
+                        });
+
+                    if let Some(serialized_panel) = &serialized_panel {
                         panel.width = serialized_panel.width.map(|w| w.round());
                         if let Some(selected_agent) = serialized_panel.selected_agent.clone() {
                             panel.selected_agent_type = selected_agent;
+                        } else if let Some(agent_type) = global_fallback.clone() {
+                            panel.selected_agent_type = agent_type;
                         }
                         if let Some(start_thread_in) = serialized_panel.start_thread_in {
                             let is_worktree_flag_enabled =
@@ -2673,9 +2779,11 @@ impl AgentPanel {
                                 );
                             }
                         }
-                        cx.notify();
-                    });
-                }
+                    } else if let Some(agent_type) = global_fallback {
+                        panel.selected_agent_type = agent_type;
+                    }
+                    cx.notify();
+                });
 
                 if let Some(restored_items) = &restored_items {
                     panel.update(cx, |panel, cx| {
@@ -3153,86 +3261,29 @@ impl AgentPanel {
         let workspace = self.workspace.clone();
         let project = self.project.clone();
         let fs = self.fs.clone();
-        let is_via_collab = self.project.read(cx).is_via_collab();
-
-        const LAST_USED_EXTERNAL_AGENT_KEY: &str = "agent_panel__last_used_external_agent";
-
-        #[derive(Serialize, Deserialize)]
-        struct LastUsedExternalAgent {
-            agent: crate::Agent,
-        }
-
         let thread_store = self.thread_store.clone();
+        let agent = agent_choice.unwrap_or_else(|| {
+            if self.project.read(cx).is_via_collab() {
+                Agent::NativeAgent
+            } else {
+                Self::agent_from_type(&self.selected_agent_type).unwrap_or(Agent::NativeAgent)
+            }
+        });
 
-        if let Some(agent) = agent_choice {
-            cx.background_spawn({
-                let agent = agent.clone();
-                async move {
-                    if let Some(serialized) =
-                        serde_json::to_string(&LastUsedExternalAgent { agent }).log_err()
-                    {
-                        KEY_VALUE_STORE
-                            .write_kvp(LAST_USED_EXTERNAL_AGENT_KEY.to_string(), serialized)
-                            .await
-                            .log_err();
-                    }
-                }
-            })
-            .detach();
-
-            let server = agent.server(fs, thread_store);
-            self.create_agent_thread(
-                server,
-                resume_session_id,
-                cwd,
-                title,
-                initial_content,
-                workspace,
-                project,
-                agent,
-                focus,
-                window,
-                cx,
-            );
-        } else {
-            cx.spawn_in(window, async move |this, cx| {
-                let ext_agent = if is_via_collab {
-                    Agent::NativeAgent
-                } else {
-                    cx.background_spawn(async move {
-                        KEY_VALUE_STORE.read_kvp(LAST_USED_EXTERNAL_AGENT_KEY)
-                    })
-                    .await
-                    .log_err()
-                    .flatten()
-                    .and_then(|value| {
-                        serde_json::from_str::<LastUsedExternalAgent>(&value).log_err()
-                    })
-                    .map(|agent| agent.agent)
-                    .unwrap_or(Agent::NativeAgent)
-                };
-
-                let server = ext_agent.server(fs, thread_store);
-                this.update_in(cx, |agent_panel, window, cx| {
-                    agent_panel.create_agent_thread(
-                        server,
-                        resume_session_id,
-                        cwd,
-                        title,
-                        initial_content,
-                        workspace,
-                        project,
-                        ext_agent,
-                        focus,
-                        window,
-                        cx,
-                    );
-                })?;
-
-                anyhow::Ok(())
-            })
-            .detach_and_log_err(cx);
-        }
+        let server = agent.server(fs, thread_store);
+        self.create_agent_thread(
+            server,
+            resume_session_id,
+            cwd,
+            title,
+            initial_content,
+            workspace,
+            project,
+            agent,
+            focus,
+            window,
+            cx,
+        );
     }
 
     fn deploy_rules_library(
@@ -4333,6 +4384,13 @@ impl AgentPanel {
             self.selected_agent_type = selected_agent.clone();
             self.serialize(cx);
         }
+        cx.background_spawn({
+            let agent_type = selected_agent.clone();
+            async move {
+                write_global_last_used_agent_type(agent_type).await;
+            }
+        })
+        .detach();
         let thread_store = server
             .clone()
             .downcast::<agent::NativeAgentServer>()

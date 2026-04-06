@@ -11413,7 +11413,7 @@ async fn test_git_worktrees_and_submodules(cx: &mut gpui::TestAppContext) {
             Path::new(path!("/project")).into(),
         );
         assert!(
-            repo.read(cx).linked_worktree_path().is_some(),
+            repo.read(cx).is_linked_worktree(),
             "linked worktree should be detected as a linked worktree"
         );
         let barrier = repo.update(cx, |repo, _| repo.barrier());
@@ -11466,7 +11466,7 @@ async fn test_git_worktrees_and_submodules(cx: &mut gpui::TestAppContext) {
             Path::new(path!("/project/subdir/some-submodule")).into(),
         );
         assert!(
-            repo.read(cx).linked_worktree_path().is_none(),
+            !repo.read(cx).is_linked_worktree(),
             "submodule should not be detected as a linked worktree"
         );
         let barrier = repo.update(cx, |repo, _| repo.barrier());

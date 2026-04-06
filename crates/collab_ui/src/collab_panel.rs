@@ -33,7 +33,8 @@ use std::{mem, sync::Arc};
 use theme::{ActiveTheme, ThemeSettings};
 use ui::{
     Avatar, AvatarAvailabilityIndicator, ContextMenu, CopyButton, Facepile, HighlightedLabel,
-    IconButtonShape, Indicator, ListHeader, ListItem, Tab, Tooltip, prelude::*, tooltip_container,
+    IconButtonShape, Indicator, ListHeader, ListItem, ListItemSpacing, Tab, Tooltip, prelude::*,
+    tooltip_container,
 };
 use util::{ResultExt, TryFutureExt, maybe};
 use workspace::{
@@ -1187,7 +1188,7 @@ impl CollabPanel {
         .into();
 
         ListItem::new(project_id as usize)
-            .height(px(24.))
+            .spacing(ListItemSpacing::Dense)
             .toggle_state(is_selected)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.workspace
@@ -1228,7 +1229,7 @@ impl CollabPanel {
         let id = peer_id.map_or(usize::MAX, |id| id.as_u64() as usize);
 
         ListItem::new(("screen", id))
-            .height(px(24.))
+            .spacing(ListItemSpacing::Dense)
             .toggle_state(is_selected)
             .start_slot(
                 h_flex()
@@ -1241,11 +1242,11 @@ impl CollabPanel {
                     ),
             )
             .child(Label::new("Screen"))
-            .when_some(peer_id, |this, _| {
+            .when_some(peer_id, |this, peer_id| {
                 this.on_click(cx.listener(move |this, _, window, cx| {
                     this.workspace
                         .update(cx, |workspace, cx| {
-                            workspace.open_shared_screen(peer_id.unwrap(), window, cx)
+                            workspace.open_shared_screen(peer_id, window, cx)
                         })
                         .ok();
                 }))
@@ -1275,7 +1276,7 @@ impl CollabPanel {
         let has_channel_buffer_changed = channel_store.has_channel_buffer_changed(channel_id);
 
         ListItem::new("channel-notes")
-            .height(px(24.))
+            .spacing(ListItemSpacing::Dense)
             .toggle_state(is_selected)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_channel_notes(channel_id, window, cx);
@@ -3240,7 +3241,7 @@ impl CollabPanel {
             )
             .child(
                 ListItem::new(ix)
-                    .height(height)
+                    .spacing(ListItemSpacing::Dense)
                     // Add one level of depth for the disclosure arrow.
                     .indent_level(depth + 1)
                     .indent_step_size(px(20.))

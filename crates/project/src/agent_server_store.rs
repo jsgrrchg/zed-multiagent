@@ -1901,7 +1901,7 @@ mod tests {
         let id = SharedString::from(id.to_string());
         RegistryAgent::Npx(RegistryNpxAgent {
             metadata: RegistryAgentMetadata {
-                id: AgentId::new(id.clone()),
+                id: id.clone(),
                 name: id.clone(),
                 description: SharedString::from(""),
                 version: SharedString::from(version.to_string()),

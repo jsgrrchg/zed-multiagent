@@ -2753,17 +2753,30 @@ async fn test_root_repo_common_dir(executor: BackgroundExecutor, cx: &mut TestAp
         }),
     )
     .await;
-    fs.add_linked_worktree_for_repo(
-        Path::new(path!("/main_repo/.git")),
-        false,
-        GitWorktree {
-            path: PathBuf::from(path!("/linked_worktree")),
-            ref_name: Some("refs/heads/feature".into()),
-            sha: "abc123".into(),
-            is_main: false,
-        },
+    fs.insert_tree(
+        path!("/linked_worktree"),
+        json!({
+            ".git": "gitdir: /main_repo/.git/worktrees/feature",
+        }),
     )
     .await;
+    fs.insert_tree(
+        path!("/main_repo/.git/worktrees/feature"),
+        json!({
+            "commondir": "../..",
+            "HEAD": "ref: refs/heads/feature",
+        }),
+    )
+    .await;
+    fs.with_git_state(Path::new(path!("/main_repo/.git")), false, |state| {
+        state.worktrees.push(GitWorktree {
+            path: PathBuf::from(path!("/linked_worktree")),
+            ref_name: "refs/heads/feature".into(),
+            sha: "abc123".into(),
+            is_main: false,
+        });
+    })
+    .unwrap();
     fs.write(
         path!("/linked_worktree/file.txt").as_ref(),
         "content".as_bytes(),

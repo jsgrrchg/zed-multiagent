@@ -13,9 +13,9 @@ use git_ui::{commit_tooltip::CommitAvatar, commit_view::CommitView, git_status_i
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Corner, DefiniteLength, DragMoveEvent,
     ElementId, Empty, Entity, EventEmitter, FocusHandle, Focusable, Hsla, PathBuilder, Pixels,
-    Point, ReadGlobal, ScrollStrategy, ScrollWheelEvent, SharedString, Subscription, Task,
-    TextStyleRefinement, UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred,
-    point, prelude::*, px, uniform_list,
+    Point, ScrollStrategy, ScrollWheelEvent, SharedString, Subscription, Task, TextStyleRefinement,
+    UniformListScrollHandle, WeakEntity, Window, actions, anchored, deferred, point, prelude::*,
+    px, uniform_list,
 };
 use language::line_diff;
 use menu::{Cancel, SelectFirst, SelectLast, SelectNext, SelectPrevious};
@@ -2895,7 +2895,7 @@ impl workspace::SerializableItem for GitGraph {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<gpui::Result<Entity<Self>>> {
-        let db = persistence::GitGraphsDb::global(cx);
+        let db = &persistence::GIT_GRAPHS;
         let Some(repo_work_path) = db.get_git_graph(item_id, workspace_id).ok().flatten() else {
             return Task::ready(Err(anyhow::anyhow!("No git graph to deserialize")));
         };
@@ -2909,7 +2909,7 @@ impl workspace::SerializableItem for GitGraph {
             wait.await;
 
             cx.update_window(window_handle, |_, window, cx| {
-                let path = repo_work_path.as_path();
+                let path: &std::path::Path = repo_work_path.as_path();
 
                 let repositories = git_store.read(cx).repositories();
                 let repo_id = repositories.iter().find_map(|(&repo_id, repo)| {
@@ -2946,7 +2946,7 @@ impl workspace::SerializableItem for GitGraph {
             .to_string_lossy()
             .to_string();
 
-        let db = persistence::GitGraphsDb::global(cx);
+        let db = &persistence::GIT_GRAPHS;
         Some(cx.background_spawn(async move {
             db.save_git_graph(item_id, workspace_id, repo_working_path)
                 .await
@@ -3040,7 +3040,7 @@ mod tests {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
-            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme::init(theme::LoadThemes::JustBase, cx);
         });
     }
 

@@ -213,7 +213,7 @@ impl RenderOnce for ThreadItem {
             .blend(color.element_background.opacity(0.2));
         let hover_bg = apparent_bg.blend(hover_color);
 
-        let gradient_overlay = GradientFade::new(base_bg, hover_bg, hover_bg)
+        let _gradient_overlay = GradientFade::new(base_bg, hover_bg, hover_bg)
             .width(px(64.0))
             .right(px(-10.0))
             .gradient_stop(0.75)
