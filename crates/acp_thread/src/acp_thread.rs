@@ -31,7 +31,9 @@ use task::{Shell, ShellBuilder};
 pub use terminal::*;
 use text::Bias;
 use ui::App;
-use util::{ResultExt, get_default_system_shell_preferring_bash, paths::PathStyle};
+use util::{
+    ResultExt, get_default_system_shell_preferring_bash, path_list::PathList, paths::PathStyle,
+};
 use uuid::Uuid;
 
 /// Key used in ACP ToolCall meta to store the tool's programmatic name.
@@ -1017,6 +1019,7 @@ struct RunningTurn {
 pub struct AcpThread {
     session_id: acp::SessionId,
     cwd: Option<PathBuf>,
+    work_dirs: Option<PathList>,
     parent_session_id: Option<acp::SessionId>,
     title: Option<SharedString>,
     provisional_title: Option<SharedString>,
@@ -1212,6 +1215,7 @@ impl AcpThread {
         Self {
             parent_session_id,
             cwd,
+            work_dirs: Some(project.read(cx).default_path_list(cx)),
             action_log,
             shared_buffers: Default::default(),
             entries: Default::default(),
@@ -1306,6 +1310,15 @@ impl AcpThread {
 
     pub fn cwd(&self) -> Option<&PathBuf> {
         self.cwd.as_ref()
+    }
+
+    pub fn work_dirs(&self) -> Option<&PathList> {
+        self.work_dirs.as_ref()
+    }
+
+    pub fn set_work_dirs(&mut self, work_dirs: PathList, cx: &mut Context<Self>) {
+        self.work_dirs = Some(work_dirs);
+        cx.notify();
     }
 
     pub fn status(&self) -> ThreadStatus {

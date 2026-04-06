@@ -1198,6 +1198,7 @@ pub struct AgentPanel {
     pending_workspace_agent_tab_opens: usize,
     start_thread_in: StartThreadIn,
     worktree_creation_status: Option<WorktreeCreationStatus>,
+    _project_subscription: Option<Subscription>,
     _thread_view_subscription: Option<Subscription>,
     _active_thread_focus_subscription: Option<Subscription>,
     _worktree_creation_task: Option<Task<()>>,
@@ -1629,6 +1630,25 @@ impl AgentPanel {
 
     fn iter_agent_tabs(&self) -> impl Iterator<Item = &AgentSessionTab> {
         self.agent_tabs().iter()
+    }
+
+    fn connection_views_for_work_dir_updates(&self, cx: &App) -> Vec<Entity<ConnectionView>> {
+        let mut seen = HashSet::default();
+        let mut views = Vec::new();
+
+        for tab in self.iter_agent_tabs() {
+            if seen.insert(tab.server_view.entity_id()) {
+                views.push(tab.server_view.clone());
+            }
+        }
+
+        if let Some(server_view) = self.active_connection_view(cx)
+            && seen.insert(server_view.entity_id())
+        {
+            views.push(server_view);
+        }
+
+        views
     }
 
     fn agent_tab_for_server_view_id(&self, server_view_id: EntityId) -> Option<&AgentSessionTab> {
@@ -2982,6 +3002,18 @@ impl AgentPanel {
             );
             store
         });
+        let project_subscription = cx.subscribe_in(
+            &project,
+            window,
+            |this, _project, event, _window, cx| match event {
+                project::Event::WorktreeAdded(_)
+                | project::Event::WorktreeRemoved(_)
+                | project::Event::WorktreeOrderChanged => {
+                    this.update_thread_work_dirs(cx);
+                }
+                _ => {}
+            },
+        );
         let mut panel = Self {
             active_pane: pane,
             center,
@@ -3019,6 +3051,7 @@ impl AgentPanel {
             pending_workspace_agent_tab_opens: 0,
             start_thread_in: StartThreadIn::default(),
             worktree_creation_status: None,
+            _project_subscription: Some(project_subscription),
             _thread_view_subscription: None,
             _active_thread_focus_subscription: None,
             _worktree_creation_task: None,
@@ -4475,6 +4508,16 @@ impl AgentPanel {
     fn active_thread_has_messages(&self, cx: &App) -> bool {
         self.active_agent_thread(cx)
             .is_some_and(|thread| !thread.read(cx).entries().is_empty())
+    }
+
+    fn update_thread_work_dirs(&mut self, cx: &mut Context<Self>) {
+        let new_work_dirs = self.project.read(cx).default_path_list(cx);
+
+        for server_view in self.connection_views_for_work_dir_updates(cx) {
+            server_view.update(cx, |server_view, cx| {
+                server_view.set_work_dirs(new_work_dirs.clone(), cx);
+            });
+        }
     }
 
     fn handle_first_send_requested(
@@ -8681,6 +8724,132 @@ mod tests {
         assert!(
             weak_view_a.upgrade().is_some(),
             "idle ConnectionView should remain alive while its tab stays open"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_worktree_changes_refresh_work_dirs_for_idle_background_threads(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_flags(true, vec!["agent-v2".to_string()]);
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project_a", json!({ "file.txt": "" }))
+            .await;
+        let project = Project::test(fs.clone(), [path!("/project_a").as_ref()], cx).await;
+
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |mw, _cx| mw.workspace().clone())
+            .unwrap();
+
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+
+        let mut cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+
+        let panel = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let text_thread_store = cx.new(|cx| TextThreadStore::fake(project.clone(), cx));
+            cx.new(|cx| AgentPanel::new(workspace, text_thread_store, None, window, cx))
+        });
+
+        let connection_a = StubAgentConnection::new();
+        connection_a.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("Response".into()),
+        )]);
+        open_thread_with_connection(&panel, connection_a, &mut cx);
+        send_message(&panel, &mut cx);
+        let session_id_a = active_session_id(&panel, &cx);
+
+        let initial_a_paths = panel.read_with(&cx, |panel, cx| {
+            panel
+                .active_agent_thread(cx)
+                .unwrap()
+                .read(cx)
+                .work_dirs()
+                .unwrap()
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(initial_a_paths, vec![PathBuf::from("/project_a")]);
+
+        let connection_b = StubAgentConnection::new();
+        open_thread_with_connection(&panel, connection_b, &mut cx);
+        let session_id_b = active_session_id(&panel, &cx);
+
+        let thread_a: Entity<AcpThread> = panel.read_with(&cx, |panel, cx| {
+            let server_view = panel
+                .iter_agent_tabs()
+                .find(|tab| {
+                    tab.server_view.read(cx).item_session_id(cx) == Some(session_id_a.clone())
+                })
+                .unwrap()
+                .server_view
+                .clone();
+            server_view
+                .read(cx)
+                .thread_view(&session_id_a)
+                .unwrap()
+                .read(cx)
+                .thread
+                .clone()
+        });
+
+        let thread_b: Entity<AcpThread> =
+            panel.read_with(&cx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        assert_eq!(
+            thread_b.read_with(&cx, |thread, _| thread.session_id().clone()),
+            session_id_b
+        );
+
+        fs.insert_tree("/project_b", json!({ "other.txt": "" }))
+            .await;
+        let (new_worktree, _) = project
+            .update(&mut cx, |project, cx| {
+                project.find_or_create_worktree("/project_b", true, cx)
+            })
+            .await
+            .unwrap();
+        cx.read(|cx| new_worktree.read(cx).as_local().unwrap().scan_complete())
+            .await;
+        cx.run_until_parked();
+
+        let mut updated_a_paths = thread_a.read_with(&cx, |thread, _| {
+            thread
+                .work_dirs()
+                .unwrap()
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        updated_a_paths.sort();
+        assert_eq!(
+            updated_a_paths,
+            vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")],
+            "idle background thread should refresh its work_dirs when worktrees change",
+        );
+
+        let mut updated_b_paths = thread_b.read_with(&cx, |thread, _| {
+            thread
+                .work_dirs()
+                .unwrap()
+                .ordered_paths()
+                .cloned()
+                .collect::<Vec<_>>()
+        });
+        updated_b_paths.sort();
+        assert_eq!(
+            updated_b_paths,
+            vec![PathBuf::from("/project_a"), PathBuf::from("/project_b")],
+            "active thread should also refresh its work_dirs when worktrees change",
         );
     }
 

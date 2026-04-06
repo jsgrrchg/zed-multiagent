@@ -61,7 +61,7 @@ use ui::{
     IconDecoration, IconDecorationKind, Indicator, KeyBinding, PopoverMenu, PopoverMenuHandle,
     SpinnerLabel, TintColor, Tooltip, WithScrollbar, prelude::*, right_click_menu,
 };
-use util::{ResultExt, size::format_file_size, time::duration_alt_display};
+use util::{ResultExt, path_list::PathList, size::format_file_size, time::duration_alt_display};
 use util::{debug_panic, defer};
 use workspace::{
     CollaboratorId, DraggedSelection, DraggedTab, ItemId, MultiWorkspace, NewTerminal,
@@ -793,6 +793,17 @@ impl ConnectionView {
     pub fn item_cwd(&self, cx: &App) -> Option<PathBuf> {
         self.item_thread(cx)
             .and_then(|thread_view| thread_view.read(cx).thread.read(cx).cwd().cloned())
+    }
+
+    pub fn set_work_dirs(&mut self, work_dirs: PathList, cx: &mut Context<Self>) {
+        if let Some(connected) = self.as_connected() {
+            for thread_view in connected.threads.values() {
+                let thread = thread_view.read(cx).thread.clone();
+                thread.update(cx, |thread, cx| {
+                    thread.set_work_dirs(work_dirs.clone(), cx);
+                });
+            }
+        }
     }
 
     pub fn as_connected(&self) -> Option<&ConnectedServerState> {
