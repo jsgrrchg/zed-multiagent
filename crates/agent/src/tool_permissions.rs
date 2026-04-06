@@ -599,6 +599,7 @@ mod tests {
             thinking_display: Default::default(),
             tool_permissions,
             show_turn_stats: false,
+            show_merge_conflict_indicator: true,
             new_thread_location: Default::default(),
             focus_composer_routing: FocusComposerRouting::default(),
             focus_composer_fallback: FocusComposerFallback::default(),
