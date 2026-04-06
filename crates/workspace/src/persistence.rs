@@ -335,16 +335,21 @@ pub fn read_serialized_multi_workspaces(
 
     window_groups
         .into_iter()
-        .map(|group| {
+        .filter_map(|group| {
             let window_id = group.first().and_then(|sw| sw.window_id);
             let state = window_id
                 .map(read_multi_workspace_state)
                 .unwrap_or_default();
-            model::SerializedMultiWorkspace {
+            let active_workspace = state
+                .active_workspace_id
+                .and_then(|id| group.iter().position(|ws| ws.workspace_id == id))
+                .or(Some(0))
+                .and_then(|index| group.into_iter().nth(index))?;
+            Some(model::SerializedMultiWorkspace {
                 id: window_id.map(|id| model::MultiWorkspaceId(id.as_u64())),
-                workspaces: group,
+                active_workspace,
                 state,
-            }
+            })
         })
         .collect()
 }
@@ -3901,6 +3906,8 @@ mod tests {
             window_10,
             MultiWorkspaceState {
                 active_workspace_id: Some(WorkspaceId(2)),
+                sidebar_open: true,
+                project_group_keys: vec![],
             },
         )
         .await;
@@ -3909,6 +3916,8 @@ mod tests {
             window_20,
             MultiWorkspaceState {
                 active_workspace_id: Some(WorkspaceId(3)),
+                sidebar_open: false,
+                project_group_keys: vec![],
             },
         )
         .await;
@@ -3943,22 +3952,22 @@ mod tests {
 
         let results = read_serialized_multi_workspaces(session_workspaces);
 
-        // Should produce 3 groups: window 10, window 20, and the orphan.
+        // Should produce 3 results: window 10, window 20, and the orphan.
         assert_eq!(results.len(), 3);
 
-        // Window 10 group: 2 workspaces, active_workspace_id = 2.
+        // Window 10: active_workspace_id = 2 picks workspace 2 (paths /b).
         let group_10 = &results[0];
-        assert_eq!(group_10.workspaces.len(), 2);
+        assert_eq!(group_10.active_workspace.workspace_id, WorkspaceId(2));
         assert_eq!(group_10.state.active_workspace_id, Some(WorkspaceId(2)));
 
-        // Window 20 group: 1 workspace, active_workspace_id = 3.
+        // Window 20: active_workspace_id = 3 picks workspace 3 (paths /c).
         let group_20 = &results[1];
-        assert_eq!(group_20.workspaces.len(), 1);
+        assert_eq!(group_20.active_workspace.workspace_id, WorkspaceId(3));
         assert_eq!(group_20.state.active_workspace_id, Some(WorkspaceId(3)));
 
-        // Orphan group: no window_id, so state is default.
+        // Orphan: no active_workspace_id, falls back to first workspace (id 4).
         let group_none = &results[2];
-        assert_eq!(group_none.workspaces.len(), 1);
+        assert_eq!(group_none.active_workspace.workspace_id, WorkspaceId(4));
         assert_eq!(group_none.state.active_workspace_id, None);
     }
 
@@ -4749,8 +4758,7 @@ mod tests {
             "Should have at least one session workspace"
         );
 
-        let multi_workspaces =
-            cx.update(|_, cx| read_serialized_multi_workspaces(session_workspaces, cx));
+        let multi_workspaces = read_serialized_multi_workspaces(session_workspaces);
         assert_eq!(
             multi_workspaces.len(),
             1,
@@ -4762,20 +4770,20 @@ mod tests {
             serialized.active_workspace.workspace_id,
             active_db_id.unwrap(),
         );
-        assert_eq!(serialized.state.project_groups.len(), 2,);
+        assert_eq!(serialized.state.project_group_keys.len(), 2,);
 
         // Verify the serialized project group keys round-trip back to the
         // originals.
         let restored_keys: Vec<ProjectGroupKey> = serialized
             .state
-            .project_groups
+            .project_group_keys
             .iter()
             .cloned()
             .map(Into::into)
             .collect();
         let expected_keys = vec![
-            ProjectGroupKey::new(None, PathList::new(&["/repo"])),
             ProjectGroupKey::new(None, PathList::new(&["/other-project"])),
+            ProjectGroupKey::new(None, PathList::new(&["/repo"])),
         ];
         assert_eq!(
             restored_keys, expected_keys,
@@ -4801,7 +4809,9 @@ mod tests {
 
         // The restored window should have the same project group keys.
         let restored_keys: Vec<ProjectGroupKey> = restored_handle
-            .read_with(cx, |mw: &MultiWorkspace, _cx| mw.project_group_keys())
+            .read_with(cx, |mw: &MultiWorkspace, _cx| {
+                mw.project_group_keys().cloned().collect()
+            })
             .unwrap();
         assert_eq!(
             restored_keys, expected_keys,

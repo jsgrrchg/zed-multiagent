@@ -454,6 +454,14 @@ impl MultiWorkspace {
         let window_id = self.window_id;
         let state = crate::persistence::model::MultiWorkspaceState {
             active_workspace_id: self.workspace().read(cx).database_id(),
+            sidebar_open: crate::workspace_sidebar_state::workspace_sidebar_state(window_id, cx)
+                .is_open,
+            project_group_keys: self
+                .project_group_keys
+                .iter()
+                .cloned()
+                .map(Into::into)
+                .collect(),
         };
         self._serialize_task = Some(cx.background_spawn(async move {
             crate::persistence::write_multi_workspace_state(window_id, state).await;
