@@ -997,12 +997,29 @@ impl<T: Clone> ExcerptRange<T> {
 
 #[derive(Clone, Debug, Default)]
 pub struct ExcerptSummary {
-    excerpt_id: ExcerptId,
-    /// The location of the last [`Excerpt`] being summarized
-    excerpt_locator: Locator,
+    path_key: PathKey,
+    path_key_index: Option<PathKeyIndex>,
+    max_anchor: Option<text::Anchor>,
     widest_line_number: u32,
     text: MBTextSummary,
     count: usize,
+}
+
+impl ExcerptSummary {
+    pub fn min() -> Self {
+        ExcerptSummary {
+            path_key: PathKey::min(),
+            path_key_index: None,
+            max_anchor: None,
+            widest_line_number: 0,
+            text: MBTextSummary::default(),
+            count: 0,
+        }
+    }
+
+    fn len(&self) -> ExcerptOffset {
+        ExcerptDimension(self.text.len)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -7992,15 +8009,21 @@ impl MultiBufferSnapshot {
         let locator = self.try_excerpt_locator_for_id(excerpt_id)?;
         let (_, _, item) =
             self.excerpts
-                .find::<Option<&Locator>, _>((), &Some(locator), Bias::Left);
-        if let Some(excerpt) = item
-            && excerpt.id == excerpt_id
-        {
-            return Some(excerpt);
-        } else if item.is_none() && excerpt_id == ExcerptId::max() {
-            return self.excerpts.last();
-        }
-        None
+                .find::<ExcerptSummary, _>((), path_key, Bias::Left);
+        first_excerpt
+    }
+
+    pub fn buffer_for_id(&self, id: BufferId) -> Option<&BufferSnapshot> {
+        self.buffers.get(&id).map(|state| &state.buffer_snapshot)
+    }
+
+    fn try_path_for_anchor(&self, anchor: ExcerptAnchor) -> Option<&PathKey> {
+        self.path_keys_by_index.get(&anchor.path)
+    }
+
+    pub fn path_for_anchor(&self, anchor: ExcerptAnchor) -> &PathKey {
+        self.try_path_for_anchor(anchor)
+            .expect("invalid anchor: path was never added to multibuffer")
     }
 
     /// Returns the excerpt containing range and its offset start within the multibuffer or none if `range` spans multiple excerpts
@@ -8922,8 +8945,9 @@ impl sum_tree::Item for Excerpt {
             text += TextSummary::from("\n");
         }
         ExcerptSummary {
-            excerpt_id: self.id,
-            excerpt_locator: self.locator.clone(),
+            path_key: self.path_key.clone(),
+            path_key_index: Some(self.path_key_index),
+            max_anchor: Some(self.range.context.end),
             widest_line_number: self.max_buffer_row,
             text: text.into(),
             count: 1,
@@ -9018,16 +9042,47 @@ impl sum_tree::ContextLessSummary for ExcerptSummary {
             summary.excerpt_locator,
             self.excerpt_locator
         );
-        self.excerpt_locator = summary.excerpt_locator.clone();
+
+        self.path_key = summary.path_key.clone();
+        self.path_key_index = summary.path_key_index;
+        self.max_anchor = summary.max_anchor;
         self.text += summary.text;
         self.widest_line_number = cmp::max(self.widest_line_number, summary.widest_line_number);
         self.count += summary.count;
     }
 }
 
-impl<'a> sum_tree::SeekTarget<'a, ExcerptSummary, Option<&'a Locator>> for Locator {
-    fn cmp(&self, cursor_location: &Option<&'a Locator>, _: ()) -> cmp::Ordering {
-        Ord::cmp(&Some(self), cursor_location)
+impl sum_tree::SeekTarget<'_, ExcerptSummary, ExcerptSummary> for AnchorSeekTarget<'_> {
+    fn cmp(
+        &self,
+        cursor_location: &ExcerptSummary,
+        _cx: <ExcerptSummary as sum_tree::Summary>::Context<'_>,
+    ) -> cmp::Ordering {
+        match self {
+            AnchorSeekTarget::Missing { path_key } => {
+                // Want to end up after any excerpts for (a different buffer at) the original path
+                match Ord::cmp(*path_key, &cursor_location.path_key) {
+                    Ordering::Less => Ordering::Less,
+                    Ordering::Equal | Ordering::Greater => Ordering::Greater,
+                }
+            }
+            AnchorSeekTarget::Excerpt {
+                path_key,
+                path_key_index,
+                anchor,
+                snapshot,
+            } => {
+                if Some(*path_key_index) != cursor_location.path_key_index {
+                    Ord::cmp(*path_key, &cursor_location.path_key)
+                } else if let Some(max_anchor) = cursor_location.max_anchor {
+                    debug_assert_eq!(max_anchor.buffer_id, snapshot.remote_id());
+                    anchor.cmp(&max_anchor, snapshot)
+                } else {
+                    Ordering::Greater
+                }
+            }
+            AnchorSeekTarget::Empty => Ordering::Greater,
+        }
     }
 }
 
