@@ -74,7 +74,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::{self, AtomicBool},
-    time::Duration,
 };
 use terminal_view::terminal_panel::{self, TerminalPanel};
 use theme::{ActiveTheme, GlobalTheme, SystemAppearance, ThemeRegistry, ThemeSettings};
