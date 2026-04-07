@@ -134,6 +134,10 @@ This fork tracks `zed-industries/zed` as `upstream` and syncs selectively:
 - **Upstream parity** — Keep the fork up to date with `zed-industries/zed` as Zed evolves, minimizing divergence and integration friction
 - **Agent orchestration UI** — Higher-level view showing all running agents, their status, and what files each one is touching. 
 
+## Known Issues
+
+- **No chat history support** — Previous conversations are not persisted or recoverable. Each agent tab starts fresh; closing a tab loses the conversation permanently.
+
 ## License
 
 Same as upstream Zed — see [LICENSE](./LICENSE).

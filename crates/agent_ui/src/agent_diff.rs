@@ -1287,7 +1287,6 @@ impl InlineReviewState {
         self.source_visibility.get(key).copied().unwrap_or(true)
     }
 
-    #[allow(dead_code)]
     fn source_for_key(&self, key: &AgentThreadKey) -> Option<&ReviewSource> {
         self.sources.iter().find(|s| &s.key == key)
     }
@@ -1494,7 +1493,6 @@ fn render_diff_hunk_controls(
                     IconButton::new(("next-hunk", row as u64), IconName::ArrowDown)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
-                        // .disabled(!has_multiple_hunks)
                         .tooltip({
                             let focus_handle = editor.focus_handle(cx);
                             move |_window, cx| {
@@ -1525,7 +1523,6 @@ fn render_diff_hunk_controls(
                     IconButton::new(("prev-hunk", row as u64), IconName::ArrowUp)
                         .shape(IconButtonShape::Square)
                         .icon_size(IconSize::Small)
-                        // .disabled(!has_multiple_hunks)
                         .tooltip({
                             let focus_handle = editor.focus_handle(cx);
                             move |_window, cx| {

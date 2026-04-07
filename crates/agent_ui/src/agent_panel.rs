@@ -1055,7 +1055,6 @@ impl StartThreadIn {
 }
 
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub enum WorktreeCreationStatus {
     Creating,
     Error(SharedString),

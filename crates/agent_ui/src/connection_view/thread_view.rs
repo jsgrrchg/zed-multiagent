@@ -9031,6 +9031,11 @@ impl Render for ThreadView {
     }
 }
 
+/// Opens a link clicked in the chat thread.
+///
+/// Resolution order: mention URI → absolute file path → external URL.
+/// Absolute paths are resolved against the current project first; if the
+/// path falls outside the project, a new worktree is added to open it.
 pub(crate) fn open_link(
     url: SharedString,
     workspace: &WeakEntity<Workspace>,
@@ -9147,6 +9152,8 @@ fn parse_absolute_path_link(url: &str) -> Option<(PathBuf, Option<RangeInclusive
     path.is_absolute().then_some((path, line_range))
 }
 
+/// Parses a line fragment like `L10`, `L10-L20`, or `10:1-20:5` into a
+/// 0-indexed inclusive line range. Column components (after `:`) are ignored.
 fn parse_line_fragment(fragment: &str) -> Option<RangeInclusive<u32>> {
     fn parse_line_number(part: &str) -> Option<u32> {
         part.trim()
@@ -9155,7 +9162,7 @@ fn parse_line_fragment(fragment: &str) -> Option<RangeInclusive<u32>> {
             .next()?
             .parse::<u32>()
             .ok()?
-            .checked_sub(1)
+            .checked_sub(1) // convert to 0-indexed
     }
 
     let fragment = fragment.trim();
@@ -9170,6 +9177,9 @@ fn parse_line_fragment(fragment: &str) -> Option<RangeInclusive<u32>> {
     Some(start..=end)
 }
 
+/// Opens an absolute file path in the workspace, optionally scrolling to a line range.
+/// First tries to resolve the path inside the current project (fast, synchronous).
+/// Falls back to adding the path as a new worktree if it's outside the project.
 fn open_absolute_path(
     workspace: &Entity<Workspace>,
     abs_path: PathBuf,
@@ -9177,6 +9187,7 @@ fn open_absolute_path(
     window: &mut Window,
     cx: &mut App,
 ) -> bool {
+    // Fast path: file belongs to the current project.
     if let Some(open_task) = workspace.update(cx, |workspace, cx| {
         let project = workspace.project();
         let project_path = project.update(cx, |project, cx| {
@@ -9188,6 +9199,7 @@ fn open_absolute_path(
         return true;
     }
 
+    // Slow path: file is outside the project; add it as a new worktree.
     let project = workspace.read(cx).project().clone();
     let project_path_task = Workspace::project_path_for_path(project, abs_path.as_path(), true, cx);
     let workspace = workspace.clone();
