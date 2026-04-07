@@ -1436,7 +1436,7 @@ impl AcpThread {
                     Some(TokenUsage {
                         max_tokens: size,
                         used_tokens: used,
-                        input_tokens: 0,
+                        input_tokens: used,
                         output_tokens: 0,
                         max_output_tokens: None,
                     }),
@@ -3182,7 +3182,7 @@ mod tests {
                 Some(&TokenUsage {
                     max_tokens: 1_000_000,
                     used_tokens: 123_456,
-                    input_tokens: 0,
+                    input_tokens: 123_456,
                     output_tokens: 0,
                     max_output_tokens: None,
                 })
