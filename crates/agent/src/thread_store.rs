@@ -2,16 +2,22 @@ use crate::{DbThread, DbThreadMetadata, ThreadsDatabase};
 use agent_client_protocol as acp;
 use anyhow::{Result, anyhow};
 use gpui::{App, Context, Entity, Global, Task, prelude::*};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use util::path_list::PathList;
 
 struct GlobalThreadStore(Entity<ThreadStore>);
 
 impl Global for GlobalThreadStore {}
 
+/// In-memory cache of thread metadata, kept in sync with the on-disk database.
+///
+/// Mutations follow an optimistic-update pattern: the cache is updated
+/// synchronously so the UI reflects the change immediately, and the database
+/// write happens asynchronously. If the write fails, the cache is reloaded
+/// from disk to restore consistency.
 pub struct ThreadStore {
-    threads: Vec<DbThreadMetadata>,
-    threads_by_paths: HashMap<PathList, Vec<usize>>,
+    threads: HashMap<acp::SessionId, DbThreadMetadata>,
+    threads_by_paths: HashMap<PathList, HashSet<acp::SessionId>>,
 }
 
 impl ThreadStore {
@@ -30,7 +36,7 @@ impl ThreadStore {
 
     pub fn new(cx: &mut Context<Self>) -> Self {
         let this = Self {
-            threads: Vec::new(),
+            threads: HashMap::default(),
             threads_by_paths: HashMap::default(),
         };
         this.reload(cx);
@@ -38,7 +44,7 @@ impl ThreadStore {
     }
 
     pub fn thread_from_session_id(&self, session_id: &acp::SessionId) -> Option<&DbThreadMetadata> {
-        self.threads.iter().find(|thread| &thread.id == session_id)
+        self.threads.get(session_id)
     }
 
     pub fn load_thread(
@@ -60,11 +66,19 @@ impl ThreadStore {
         folder_paths: PathList,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        let metadata = self.metadata_for_thread(&id, &thread, &folder_paths);
+        self.upsert_cached_thread(metadata, cx);
+
         let database_future = ThreadsDatabase::connect(cx);
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
-            database.save_thread(id, thread, folder_paths).await?;
-            this.update(cx, |this, cx| this.reload(cx))
+            let result = database.save_thread(id, thread, folder_paths).await;
+
+            if result.is_err() {
+                let _ = this.update(cx, |this, cx| this.reload(cx));
+            }
+
+            result
         })
     }
 
@@ -73,20 +87,36 @@ impl ThreadStore {
         id: acp::SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.remove_cached_thread(&id, cx);
+
         let database_future = ThreadsDatabase::connect(cx);
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
-            database.delete_thread(id.clone()).await?;
-            this.update(cx, |this, cx| this.reload(cx))
+            let result = database.delete_thread(id.clone()).await;
+
+            if result.is_err() {
+                let _ = this.update(cx, |this, cx| this.reload(cx));
+            }
+
+            result
         })
     }
 
     pub fn delete_threads(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
+        self.threads.clear();
+        self.threads_by_paths.clear();
+        cx.notify();
+
         let database_future = ThreadsDatabase::connect(cx);
         cx.spawn(async move |this, cx| {
             let database = database_future.await.map_err(|err| anyhow!(err))?;
-            database.delete_threads().await?;
-            this.update(cx, |this, cx| this.reload(cx))
+            let result = database.delete_threads().await;
+
+            if result.is_err() {
+                let _ = this.update(cx, |this, cx| this.reload(cx));
+            }
+
+            result
         })
     }
 
@@ -96,20 +126,7 @@ impl ThreadStore {
             let database = database_connection.await.map_err(|err| anyhow!(err))?;
             let all_threads = database.list_threads().await?;
             this.update(cx, |this, cx| {
-                this.threads.clear();
-                this.threads_by_paths.clear();
-                for thread in all_threads {
-                    if thread.parent_session_id.is_some() {
-                        continue;
-                    }
-                    let index = this.threads.len();
-                    this.threads_by_paths
-                        .entry(thread.folder_paths.clone())
-                        .or_default()
-                        .push(index);
-                    this.threads.push(thread);
-                }
-                cx.notify();
+                this.replace_cache(all_threads, cx);
             })
         })
         .detach_and_log_err(cx);
@@ -120,7 +137,7 @@ impl ThreadStore {
     }
 
     pub fn entries(&self) -> impl Iterator<Item = DbThreadMetadata> + '_ {
-        self.threads.iter().cloned()
+        self.sorted_entries().into_iter()
     }
 
     /// Returns threads whose folder_paths match the given paths exactly.
@@ -129,7 +146,91 @@ impl ThreadStore {
         self.threads_by_paths
             .get(paths)
             .into_iter()
-            .flat_map(|indices| indices.iter().map(|&index| &self.threads[index]))
+            .flat_map(|session_ids| session_ids.iter().filter_map(|id| self.threads.get(id)))
+    }
+
+    fn metadata_for_thread(
+        &self,
+        id: &acp::SessionId,
+        thread: &DbThread,
+        folder_paths: &PathList,
+    ) -> DbThreadMetadata {
+        let existing_thread = self.threads.get(id);
+        let parent_session_id = thread
+            .subagent_context
+            .as_ref()
+            .map(|ctx| ctx.parent_thread_id.clone());
+
+        DbThreadMetadata {
+            id: id.clone(),
+            parent_session_id,
+            title: thread.title.clone(),
+            updated_at: thread.updated_at,
+            created_at: existing_thread
+                .and_then(|thread| thread.created_at)
+                .or(Some(thread.updated_at)),
+            folder_paths: folder_paths.clone(),
+        }
+    }
+
+    fn replace_cache(&mut self, all_threads: Vec<DbThreadMetadata>, cx: &mut Context<Self>) {
+        self.threads.clear();
+        self.threads_by_paths.clear();
+
+        for thread in all_threads {
+            self.upsert_cached_thread(thread, cx);
+        }
+    }
+
+    fn upsert_cached_thread(&mut self, thread: DbThreadMetadata, cx: &mut Context<Self>) {
+        if thread.parent_session_id.is_some() {
+            self.remove_cached_thread(&thread.id, cx);
+            return;
+        }
+
+        let previous_paths = self.threads.get(&thread.id).and_then(|previous_thread| {
+            (previous_thread.folder_paths != thread.folder_paths)
+                .then(|| previous_thread.folder_paths.clone())
+        });
+
+        if let Some(previous_paths) = previous_paths {
+            self.remove_thread_from_path_index(&previous_paths, &thread.id);
+        }
+
+        self.threads.insert(thread.id.clone(), thread.clone());
+        self.threads_by_paths
+            .entry(thread.folder_paths.clone())
+            .or_default()
+            .insert(thread.id);
+        cx.notify();
+    }
+
+    fn remove_cached_thread(&mut self, session_id: &acp::SessionId, cx: &mut Context<Self>) {
+        if let Some(previous_thread) = self.threads.remove(session_id) {
+            self.remove_thread_from_path_index(&previous_thread.folder_paths, session_id);
+            cx.notify();
+        }
+    }
+
+    fn remove_thread_from_path_index(&mut self, paths: &PathList, session_id: &acp::SessionId) {
+        let mut should_remove = false;
+        if let Some(session_ids) = self.threads_by_paths.get_mut(paths) {
+            session_ids.remove(session_id);
+            should_remove = session_ids.is_empty();
+        }
+        if should_remove {
+            self.threads_by_paths.remove(paths);
+        }
+    }
+
+    fn sorted_entries(&self) -> Vec<DbThreadMetadata> {
+        let mut entries = self.threads.values().cloned().collect::<Vec<_>>();
+        entries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        entries
     }
 }
 
@@ -351,5 +452,84 @@ mod tests {
             let no_threads: Vec<_> = store.threads_for_paths(&nonexistent).collect();
             assert!(no_threads.is_empty());
         });
+    }
+
+    #[gpui::test]
+    async fn test_save_thread_updates_cache_before_db_round_trip(cx: &mut TestAppContext) {
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        cx.run_until_parked();
+
+        let thread_id = session_id("thread-a");
+        let paths = PathList::new(&[std::path::PathBuf::from("/home/user/project-a")]);
+        let thread = make_thread(
+            "Immediate Thread",
+            Utc.with_ymd_and_hms(2024, 1, 3, 0, 0, 0).unwrap(),
+        );
+
+        let save_task = thread_store.update(cx, |store, cx| {
+            let save_task = store.save_thread(thread_id.clone(), thread, paths.clone(), cx);
+
+            let entries = store.entries().collect::<Vec<_>>();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].id, thread_id);
+
+            let path_entries = store.threads_for_paths(&paths).collect::<Vec<_>>();
+            assert_eq!(path_entries.len(), 1);
+            assert_eq!(path_entries[0].id, thread_id);
+
+            save_task
+        });
+
+        save_task.await.unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_save_thread_moves_cached_path_index_without_reload(cx: &mut TestAppContext) {
+        let thread_store = cx.new(|cx| ThreadStore::new(cx));
+        cx.run_until_parked();
+
+        let thread_id = session_id("thread-a");
+        let old_paths = PathList::new(&[std::path::PathBuf::from("/home/user/project-a")]);
+        let new_paths = PathList::new(&[std::path::PathBuf::from("/home/user/project-b")]);
+
+        let save_original = thread_store.update(cx, |store, cx| {
+            store.save_thread(
+                thread_id.clone(),
+                make_thread(
+                    "Thread A",
+                    Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+                ),
+                old_paths.clone(),
+                cx,
+            )
+        });
+        save_original.await.unwrap();
+
+        let save_moved = thread_store.update(cx, |store, cx| {
+            let save_task = store.save_thread(
+                thread_id.clone(),
+                make_thread(
+                    "Thread A",
+                    Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap(),
+                ),
+                new_paths.clone(),
+                cx,
+            );
+
+            assert!(
+                store
+                    .threads_for_paths(&old_paths)
+                    .collect::<Vec<_>>()
+                    .is_empty()
+            );
+            let new_entries = store.threads_for_paths(&new_paths).collect::<Vec<_>>();
+            assert_eq!(new_entries.len(), 1);
+            assert_eq!(new_entries[0].id, thread_id);
+
+            save_task
+        });
+        save_moved.await.unwrap();
+        cx.run_until_parked();
     }
 }

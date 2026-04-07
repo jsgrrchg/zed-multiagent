@@ -499,6 +499,9 @@ impl ThreadsDatabase {
                 updated_at = excluded.updated_at,
                 data_type = excluded.data_type,
                 data = excluded.data
+            -- Only overwrite if the incoming data is at least as recent,
+            -- preventing optimistic cache writes from clobbering newer state.
+            WHERE excluded.updated_at >= threads.updated_at
         "})?;
 
         insert((
@@ -763,6 +766,39 @@ mod tests {
         assert!(
             entries[0].created_at.is_some(),
             "created_at should be populated"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_save_thread_does_not_overwrite_newer_metadata(cx: &mut TestAppContext) {
+        let database = ThreadsDatabase::new(cx.executor()).unwrap();
+
+        let thread_id = session_id("thread-a");
+        let newer_thread = make_thread(
+            "Newest Thread",
+            Utc.with_ymd_and_hms(2024, 1, 3, 0, 0, 0).unwrap(),
+        );
+        let older_thread = make_thread(
+            "Older Thread",
+            Utc.with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap(),
+        );
+
+        database
+            .save_thread(thread_id.clone(), newer_thread, PathList::default())
+            .await
+            .unwrap();
+        database
+            .save_thread(thread_id.clone(), older_thread, PathList::default())
+            .await
+            .unwrap();
+
+        let entries = database.list_threads().await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, thread_id);
+        assert_eq!(entries[0].title.as_ref(), "Newest Thread");
+        assert_eq!(
+            entries[0].updated_at,
+            Utc.with_ymd_and_hms(2024, 1, 3, 0, 0, 0).unwrap()
         );
     }
 
