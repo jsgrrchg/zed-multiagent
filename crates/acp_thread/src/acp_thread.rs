@@ -1431,6 +1431,18 @@ impl AcpThread {
             acp::SessionUpdate::Plan(plan) => {
                 self.update_plan(plan, cx);
             }
+            acp::SessionUpdate::UsageUpdate(acp::UsageUpdate { used, size, .. }) => {
+                self.update_token_usage(
+                    Some(TokenUsage {
+                        max_tokens: size,
+                        used_tokens: used,
+                        input_tokens: 0,
+                        output_tokens: 0,
+                        max_output_tokens: None,
+                    }),
+                    cx,
+                );
+            }
             acp::SessionUpdate::SessionInfoUpdate(info_update) => {
                 if let acp::MaybeUndefined::Value(title) = info_update.title {
                     let had_provisional = self.provisional_title.take().is_some();
@@ -3133,6 +3145,48 @@ mod tests {
         thread.read_with(cx, |thread, _cx| {
             assert_eq!(thread.plan().entries.len(), 2);
             assert!(thread.entries().is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_usage_update_updates_token_usage(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let connection = Rc::new(FakeAgentConnection::new());
+        let thread = cx
+            .update(|cx| connection.new_session(project, Path::new(path!("/test")), cx))
+            .await
+            .unwrap();
+
+        cx.update(|cx| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .handle_session_update(
+                        acp::SessionUpdate::UsageUpdate(acp::UsageUpdate {
+                            used: 123_456,
+                            size: 1_000_000,
+                            cost: None,
+                            meta: None,
+                        }),
+                        cx,
+                    )
+                    .unwrap();
+            });
+        });
+
+        thread.read_with(cx, |thread, _cx| {
+            assert_eq!(
+                thread.token_usage(),
+                Some(&TokenUsage {
+                    max_tokens: 1_000_000,
+                    used_tokens: 123_456,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    max_output_tokens: None,
+                })
+            );
         });
     }
 
