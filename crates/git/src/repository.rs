@@ -3964,7 +3964,7 @@ mod tests {
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].path, PathBuf::from("/home/user/project"));
         assert_eq!(result[0].sha.as_ref(), "abc123def");
-        assert_eq!(result[0].ref_name, Some("refs/heads/main".into()));
+        assert_eq!(result[0].ref_name, SharedString::from("refs/heads/main"));
         assert!(result[0].is_main);
 
         // Multiple worktrees

@@ -3164,12 +3164,7 @@ mod tests {
             thread.update(cx, |thread, cx| {
                 thread
                     .handle_session_update(
-                        acp::SessionUpdate::UsageUpdate(acp::UsageUpdate {
-                            used: 123_456,
-                            size: 1_000_000,
-                            cost: None,
-                            meta: None,
-                        }),
+                        acp::SessionUpdate::UsageUpdate(acp::UsageUpdate::new(123_456, 1_000_000)),
                         cx,
                     )
                     .unwrap();
