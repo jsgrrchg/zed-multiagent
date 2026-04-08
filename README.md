@@ -104,6 +104,7 @@ This fork tracks `zed-industries/zed` as `upstream` and syncs selectively:
 - External agent restart controls
 - Per-file line count stats in review view
 - Resizable message composer
+- Context window usage tracking for ACP agents (wired `UsageUpdate` events to display token consumption in the composer)
 
 ### In Progress
 
