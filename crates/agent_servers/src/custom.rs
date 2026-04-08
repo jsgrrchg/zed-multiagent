@@ -359,17 +359,17 @@ impl AgentServer for CustomAgentServer {
                         .with_context(|| {
                             format!("Custom agent server `{}` is not registered", name)
                         })?;
-                    anyhow::Ok(agent.get_command(
-                        extra_env,
-                        delegate.new_version_available,
-                        &mut cx.to_async(),
-                    ))
+                    if let Some(new_version_available_tx) = delegate.new_version_available {
+                        agent.set_new_version_available_tx(new_version_available_tx);
+                    }
+                    anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
                 })??
                 .await?;
             let connection = crate::acp::connect(
                 name,
                 project,
                 command,
+                store.clone(),
                 default_mode,
                 default_model,
                 default_config_options,

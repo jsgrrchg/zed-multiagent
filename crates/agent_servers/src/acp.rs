@@ -9,19 +9,20 @@ use anyhow::anyhow;
 use collections::HashMap;
 use futures::AsyncBufReadExt as _;
 use futures::io::BufReader;
-use project::Project;
-use project::agent_server_store::AgentServerCommand;
+use project::agent_server_store::{AgentServerCommand, AgentServerStore};
+use project::{AgentId, Project};
+use remote::remote_client::Interactive;
 use serde::Deserialize;
 use settings::Settings as _;
-use task::{ShellBuilder, SpawnInTerminal};
-use util::ResultExt as _;
-use util::process::Child;
-
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::{any::Any, cell::RefCell};
 use std::{path::Path, rc::Rc};
+use task::{ShellBuilder, SpawnInTerminal};
 use thiserror::Error;
+use util::ResultExt as _;
+use util::path_list::PathList;
+use util::process::Child;
 
 use anyhow::{Context as _, Result};
 use gpui::{App, AppContext as _, AsyncApp, Entity, SharedString, Task, WeakEntity};
@@ -42,7 +43,7 @@ pub struct AcpConnection {
     connection: Rc<acp::ClientSideConnection>,
     sessions: Rc<RefCell<HashMap<acp::SessionId, AcpSession>>>,
     auth_methods: Vec<acp::AuthMethod>,
-    command: AgentServerCommand,
+    agent_server_store: WeakEntity<AgentServerStore>,
     agent_capabilities: acp::AgentCapabilities,
     default_mode: Option<acp::SessionModeId>,
     default_model: Option<acp::ModelId>,
@@ -163,6 +164,7 @@ pub async fn connect(
     server_name: SharedString,
     project: Entity<Project>,
     command: AgentServerCommand,
+    agent_server_store: WeakEntity<AgentServerStore>,
     default_mode: Option<acp::SessionModeId>,
     default_model: Option<acp::ModelId>,
     default_config_options: HashMap<String, String>,
@@ -172,6 +174,7 @@ pub async fn connect(
         server_name,
         project,
         command.clone(),
+        agent_server_store,
         default_mode,
         default_model,
         default_config_options,
@@ -188,20 +191,51 @@ impl AcpConnection {
         server_name: SharedString,
         project: Entity<Project>,
         command: AgentServerCommand,
+        agent_server_store: WeakEntity<AgentServerStore>,
         default_mode: Option<acp::SessionModeId>,
         default_model: Option<acp::ModelId>,
         default_config_options: HashMap<String, String>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
+        let root_dir = project.read_with(cx, |project, cx| {
+            project
+                .default_path_list(cx)
+                .ordered_paths()
+                .next()
+                .cloned()
+        });
+        let original_command = command.clone();
+        let (path, args, env) = project
+            .read_with(cx, |project, cx| {
+                project.remote_client().and_then(|client| {
+                    let template = client
+                        .read(cx)
+                        .build_command_with_options(
+                            Some(command.path.display().to_string()),
+                            &command.args,
+                            &command.env.clone().into_iter().flatten().collect(),
+                            root_dir.as_ref().map(|path| path.display().to_string()),
+                            None,
+                            Interactive::No,
+                        )
+                        .log_err()?;
+                    Some((template.program, template.args, template.env))
+                })
+            })
+            .unwrap_or_else(|| {
+                (
+                    command.path.display().to_string(),
+                    command.args,
+                    command.env.unwrap_or_default(),
+                )
+            });
+
         let shell = cx.update(|cx| TerminalSettings::get(None, cx).shell.clone());
         let builder = ShellBuilder::new(&shell, cfg!(windows)).non_interactive();
-        let mut child =
-            builder.build_std_command(Some(command.path.display().to_string()), &command.args);
-        child.envs(command.env.iter().flatten());
+        let mut child = builder.build_std_command(Some(path.clone()), &args);
+        child.envs(env.clone());
         if let Some(cwd) = project.update(cx, |project, cx| {
-            project
-                .is_local()
-                .then(|| project.default_agent_server_cwd(cx))
+            project.is_local().then(|| project.default_agent_server_cwd(cx))
         }) {
             child.current_dir(cwd);
         }
@@ -210,11 +244,7 @@ impl AcpConnection {
         let stdout = child.stdout.take().context("Failed to take stdout")?;
         let stdin = child.stdin.take().context("Failed to take stdin")?;
         let stderr = child.stderr.take().context("Failed to take stderr")?;
-        log::debug!(
-            "Spawning external agent server: {:?}, {:?}",
-            command.path,
-            command.args
-        );
+        log::debug!("Spawning external agent server: {:?}, {:?}", path, args);
         log::trace!("Spawned (pid: {})", child.id());
 
         let sessions = Rc::new(RefCell::new(HashMap::default()));
@@ -332,13 +362,13 @@ impl AcpConnection {
 
         // TODO: Remove this override once Google team releases their official auth methods
         let auth_methods = if server_name == GEMINI_NAME {
-            let mut args = command.args.clone();
-            args.retain(|a| a != "--experimental-acp");
+            let mut gemini_args = original_command.args.clone();
+            gemini_args.retain(|a| a != "--experimental-acp" && a != "--acp");
             let value = serde_json::json!({
                 "label": "gemini /auth",
-                "command": command.path.to_string_lossy().into_owned(),
-                "args": args,
-                "env": command.env.clone().unwrap_or_default(),
+                "command": original_command.path.to_string_lossy(),
+                "args": gemini_args,
+                "env": original_command.env.unwrap_or_default(),
             });
             let meta = acp::Meta::from_iter([("terminal-auth".to_string(), value)]);
             vec![acp::AuthMethod::Agent(
@@ -351,7 +381,7 @@ impl AcpConnection {
         };
         Ok(Self {
             auth_methods,
-            command,
+            agent_server_store,
             connection,
             server_name,
             display_name,
@@ -487,18 +517,12 @@ fn first_class_terminal_auth_task(
     server_name: &SharedString,
     method: &acp::AuthMethodTerminal,
 ) -> SpawnInTerminal {
-    let mut args = command.args.clone();
-    args.extend(method.args.clone());
-
-    let mut env = command.env.clone().unwrap_or_default();
-    env.extend(method.env.clone());
-
     acp_thread::build_terminal_auth_task(
         terminal_auth_task_id(server_name, &method.id),
         method.name.clone(),
         command.path.to_string_lossy().into_owned(),
-        args,
-        env,
+        command.args.clone(),
+        command.env.clone().unwrap_or_default(),
     )
 }
 
@@ -890,14 +914,38 @@ impl AgentConnection for AcpConnection {
     fn terminal_auth_task(
         &self,
         method_id: &acp::AuthMethodId,
-        _cx: &App,
-    ) -> Option<SpawnInTerminal> {
-        resolve_terminal_auth_task(
-            &self.command,
-            &self.server_name,
-            method_id,
-            &self.auth_methods,
-        )
+        cx: &App,
+    ) -> Option<Task<Result<SpawnInTerminal>>> {
+        let method = self
+            .auth_methods
+            .iter()
+            .find(|method| method.id() == method_id)?;
+
+        match method {
+            acp::AuthMethod::Terminal(terminal) if cx.has_flag::<AcpBetaFeatureFlag>() => {
+                let agent_id = self.id.clone();
+                let terminal = terminal.clone();
+                let store = self.agent_server_store.clone();
+                Some(cx.spawn(async move |cx| {
+                    let command = store
+                        .update(cx, |store, cx| {
+                            let agent = store
+                                .get_external_agent(&agent_id)
+                                .context("Agent server not found")?;
+                            anyhow::Ok(agent.get_command(
+                                terminal.args.clone(),
+                                HashMap::from_iter(terminal.env.clone()),
+                                &mut cx.to_async(),
+                            ))
+                        })?
+                        .context("Failed to get agent command")?
+                        .await?;
+                    Ok(terminal_auth_task(&command, &agent_id, &terminal))
+                }))
+            }
+            _ => meta_terminal_auth_task(&self.id, method_id, method)
+                .map(|task| Task::ready(Ok(task))),
+        }
     }
 
     fn authenticate(&self, method_id: acp::AuthMethodId, cx: &mut App) -> Task<Result<()>> {
@@ -1602,22 +1650,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_class_terminal_auth_merges_command_args_and_env() {
+    fn first_class_terminal_auth_builds_from_prebuilt_command() {
         let command = AgentServerCommand {
             path: "/path/to/agent".into(),
-            args: vec!["--acp".into(), "--verbose".into()],
+            args: vec!["--acp".into(), "--verbose".into(), "/auth".into()],
             env: Some(HashMap::from_iter([
                 ("BASE".into(), "1".into()),
-                ("SHARED".into(), "base".into()),
+                ("SHARED".into(), "override".into()),
+                ("EXTRA".into(), "2".into()),
             ])),
         };
         let server_name: SharedString = "test-agent".into();
-        let method = acp::AuthMethodTerminal::new("login", "Login")
-            .args(vec!["/auth".into()])
-            .env(std::collections::HashMap::from([
-                ("EXTRA".into(), "2".into()),
-                ("SHARED".into(), "override".into()),
-            ]));
+        let method = acp::AuthMethodTerminal::new("login", "Login");
 
         let task = first_class_terminal_auth_task(&command, &server_name, &method);
 
@@ -1670,18 +1714,16 @@ mod tests {
     fn first_class_terminal_auth_takes_precedence_over_legacy_meta() {
         let command = AgentServerCommand {
             path: "/path/to/agent".into(),
-            args: vec!["--acp".into()],
-            env: Some(HashMap::from_iter([("BASE".into(), "1".into())])),
+            args: vec!["--acp".into(), "/auth".into()],
+            env: Some(HashMap::from_iter([
+                ("BASE".into(), "1".into()),
+                ("AUTH_MODE".into(), "first-class".into()),
+            ])),
         };
         let server_name: SharedString = "test-agent".into();
         let method_id = acp::AuthMethodId::new("login");
         let methods = vec![acp::AuthMethod::Terminal(
             acp::AuthMethodTerminal::new(method_id.clone(), "Login")
-                .args(vec!["/auth".into()])
-                .env(std::collections::HashMap::from([(
-                    "AUTH_MODE".into(),
-                    "first-class".into(),
-                )]))
                 .meta(acp::Meta::from_iter([(
                     "terminal-auth".to_string(),
                     serde_json::json!({
