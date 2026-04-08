@@ -319,6 +319,22 @@ pub struct TurnFields {
     pub turn_generation: usize,
     pub turn_started_at: Option<Instant>,
     pub turn_tokens: Option<u64>,
+    pub turn_usage_baseline: Option<u64>,
+}
+
+fn next_turn_token_count(
+    current_turn_tokens: u64,
+    usage: &acp_thread::TokenUsage,
+    is_native_thread: bool,
+    turn_usage_baseline: Option<u64>,
+) -> u64 {
+    if is_native_thread {
+        current_turn_tokens.saturating_add(usage.output_tokens)
+    } else {
+        usage
+            .used_tokens
+            .saturating_sub(turn_usage_baseline.unwrap_or_default())
+    }
 }
 
 impl ThreadView {
@@ -805,6 +821,13 @@ impl ThreadView {
     pub fn start_turn(&mut self, cx: &mut Context<Self>) -> usize {
         self.turn_fields.turn_generation += 1;
         let generation = self.turn_fields.turn_generation;
+        self.turn_fields.turn_usage_baseline = (!self.as_native_thread(cx).is_some()).then(|| {
+            self.thread
+                .read(cx)
+                .token_usage()
+                .map(|usage| usage.used_tokens)
+                .unwrap_or_default()
+        });
         self.turn_fields.turn_started_at = Some(Instant::now());
         self.turn_fields.last_turn_duration = None;
         self.turn_fields.last_turn_tokens = None;
@@ -833,6 +856,7 @@ impl ThreadView {
             .take()
             .map(|started| started.elapsed());
         self.turn_fields.last_turn_tokens = self.turn_fields.turn_tokens.take();
+        self.turn_fields.turn_usage_baseline = None;
         self.turn_fields._turn_timer_task = None;
         if self.parent_id.is_none() {
             self.unsuppress_merge_conflict_notification(cx);
@@ -856,9 +880,15 @@ impl ThreadView {
     }
 
     pub fn update_turn_tokens(&mut self, cx: &App) {
+        let is_native_thread = self.as_native_thread(cx).is_some();
         if let Some(usage) = self.thread.read(cx).token_usage() {
             if let Some(tokens) = &mut self.turn_fields.turn_tokens {
-                *tokens += usage.output_tokens;
+                *tokens = next_turn_token_count(
+                    *tokens,
+                    usage,
+                    is_native_thread,
+                    self.turn_fields.turn_usage_baseline,
+                );
             }
         }
     }
@@ -9271,6 +9301,35 @@ mod tests {
     #[test]
     fn test_parse_absolute_path_link_rejects_relative_paths() {
         assert_eq!(parse_absolute_path_link("thread_view.rs#L10"), None);
+    }
+
+    #[test]
+    fn test_next_turn_token_count_uses_context_delta_for_external_acp() {
+        let usage = acp_thread::TokenUsage {
+            max_tokens: 1_000_000,
+            used_tokens: 153_000,
+            input_tokens: 153_000,
+            output_tokens: 0,
+            max_output_tokens: None,
+        };
+
+        assert_eq!(
+            next_turn_token_count(0, &usage, false, Some(120_000)),
+            33_000
+        );
+    }
+
+    #[test]
+    fn test_next_turn_token_count_preserves_native_output_accumulation() {
+        let usage = acp_thread::TokenUsage {
+            max_tokens: 200_000,
+            used_tokens: 75_000,
+            input_tokens: 50_000,
+            output_tokens: 250,
+            max_output_tokens: Some(8_000),
+        };
+
+        assert_eq!(next_turn_token_count(500, &usage, true, None), 750);
     }
 
     #[gpui::test]
