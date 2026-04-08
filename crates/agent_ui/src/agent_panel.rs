@@ -507,13 +507,15 @@ pub fn init(cx: &mut App) {
                         window.defer(cx, move |window, cx| {
                             if let Some(panel) = panel.upgrade() {
                                 panel.update(cx, |panel, cx| {
+                                    let initial_content =
+                                        panel.take_active_draft_initial_content(cx);
                                     panel.request_workspace_open_for_next_agent_thread();
                                     panel.external_thread(
                                         action.agent.clone(),
                                         None,
                                         None,
                                         None,
-                                        None,
+                                        initial_content,
                                         true,
                                         window,
                                         cx,
@@ -3245,6 +3247,36 @@ impl AgentPanel {
         self.new_agent_thread(self.effective_agent_type(cx), window, cx);
     }
 
+    fn take_active_draft_initial_content(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<AgentInitialContent> {
+        self.active_thread_view(cx).and_then(|thread_view| {
+            thread_view.update(cx, |thread_view, cx| {
+                let draft_blocks = thread_view
+                    .thread
+                    .read(cx)
+                    .draft_prompt()
+                    .map(|draft| draft.to_vec())
+                    .filter(|draft| !draft.is_empty());
+
+                let draft_blocks = draft_blocks.or_else(|| {
+                    let text = thread_view.message_editor.read(cx).text(cx);
+                    if text.trim().is_empty() {
+                        None
+                    } else {
+                        Some(vec![acp::ContentBlock::Text(acp::TextContent::new(text))])
+                    }
+                });
+
+                draft_blocks.map(|blocks| AgentInitialContent::ContentBlock {
+                    blocks,
+                    auto_submit: false,
+                })
+            })
+        })
+    }
+
     fn new_native_agent_thread_from_summary(
         &mut self,
         action: &NewNativeAgentThreadFromSummary,
@@ -4351,6 +4383,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let initial_content = self.take_active_draft_initial_content(cx);
         match agent {
             AgentType::TextThread => {
                 window.dispatch_action(NewTextThread.boxed_clone(), cx);
@@ -4360,7 +4393,7 @@ impl AgentPanel {
                 None,
                 None,
                 None,
-                None,
+                initial_content,
                 focus,
                 window,
                 cx,
@@ -4370,7 +4403,7 @@ impl AgentPanel {
                 None,
                 None,
                 None,
-                None,
+                initial_content,
                 focus,
                 window,
                 cx,
