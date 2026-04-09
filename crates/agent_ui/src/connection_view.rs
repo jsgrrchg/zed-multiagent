@@ -746,7 +746,19 @@ impl ConnectionView {
     }
 
     pub fn item_tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
-        Some(self.item_tab_title(cx))
+        let title = self.item_tab_title(cx);
+        let suffix = self.item_thread(cx).and_then(|thread_view| {
+            thread_view
+                .read(cx)
+                .session_restore_kind
+                .tab_tooltip_suffix()
+                .map(str::to_string)
+        });
+
+        Some(match suffix {
+            Some(suffix) => format!("{title} ({suffix})").into(),
+            None => title,
+        })
     }
 
     pub fn item_tab_icon(&self, cx: &App) -> (Option<SharedString>, IconName) {
@@ -1153,10 +1165,11 @@ impl ConnectionView {
 
             telemetry::event!("Agent Thread Started", agent = connection.telemetry_id());
 
-            let mut resumed_without_history = false;
+            let mut session_restore_kind = SessionRestoreKind::NewSession;
             let result = if let Some(session_id) = load_session_id.clone() {
                 cx.update(|_, cx| {
                     if connection.supports_load_session() {
+                        session_restore_kind = SessionRestoreKind::RestoredWithHistory;
                         connection.clone().load_session(
                             session_id,
                             project.clone(),
@@ -1165,7 +1178,7 @@ impl ConnectionView {
                             cx,
                         )
                     } else if connection.supports_resume_session() {
-                        resumed_without_history = true;
+                        session_restore_kind = SessionRestoreKind::ResumedWithoutHistory;
                         connection.clone().resume_session(
                             session_id,
                             project.clone(),
@@ -1227,7 +1240,7 @@ impl ConnectionView {
                             None,
                             thread,
                             conversation.clone(),
-                            resumed_without_history,
+                            session_restore_kind,
                             initial_content,
                             history.clone(),
                             window,
@@ -1282,7 +1295,7 @@ impl ConnectionView {
         parent_id: Option<acp::SessionId>,
         thread: Entity<AcpThread>,
         conversation: Entity<Conversation>,
-        resumed_without_history: bool,
+        session_restore_kind: SessionRestoreKind,
         initial_content: Option<AgentInitialContent>,
         history: Entity<ThreadHistory>,
         window: &mut Window,
@@ -1464,7 +1477,7 @@ impl ConnectionView {
                 list_state,
                 prompt_capabilities,
                 available_commands,
-                resumed_without_history,
+                session_restore_kind,
                 self.project.downgrade(),
                 self.thread_store.clone(),
                 history,
@@ -2164,7 +2177,7 @@ impl ConnectionView {
                     Some(parent_id),
                     subagent_thread,
                     conversation,
-                    false,
+                    SessionRestoreKind::RestoredWithHistory,
                     None,
                     history,
                     window,
@@ -3780,8 +3793,72 @@ pub(crate) mod tests {
 
         thread_view.read_with(cx, |view, cx| {
             let state = view.active_thread().unwrap();
-            assert!(state.read(cx).resumed_without_history);
+            assert_eq!(
+                state.read(cx).session_restore_kind,
+                SessionRestoreKind::ResumedWithoutHistory
+            );
             assert_eq!(state.read(cx).list_state.item_count(), 0);
+            let tooltip = view
+                .item_tab_tooltip_text(cx)
+                .expect("resumed session should expose a tooltip");
+            assert!(
+                tooltip.contains("partial resume; previous messages unavailable"),
+                "tooltip should make the partial resume explicit, got: {tooltip}",
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_load_session_marks_full_history_restore(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let thread_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConnectionView::new(
+                    Rc::new(StubAgentServer::new(CwdCapturingConnection::new())),
+                    connection_store,
+                    Agent::Custom {
+                        name: "Test".into(),
+                    },
+                    Some(SessionId::new("restored-session")),
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    None,
+                    window,
+                    cx,
+                )
+            })
+        });
+
+        cx.run_until_parked();
+
+        thread_view.read_with(cx, |view, cx| {
+            let state = view.active_thread().unwrap();
+            assert_eq!(
+                state.read(cx).session_restore_kind,
+                SessionRestoreKind::RestoredWithHistory
+            );
+            let tooltip = view
+                .item_tab_tooltip_text(cx)
+                .expect("restored session should expose a tooltip");
+            assert!(
+                !tooltip.contains("partial resume; previous messages unavailable"),
+                "full restores should not be labeled as partial resumes, got: {tooltip}",
+            );
         });
     }
 

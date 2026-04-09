@@ -270,7 +270,7 @@ pub struct ThreadView {
     pub discarded_partial_edits: HashSet<agent_client_protocol::ToolCallId>,
     pub is_loading_contents: bool,
     pub new_server_version_available: Option<SharedString>,
-    pub resumed_without_history: bool,
+    pub session_restore_kind: SessionRestoreKind,
     pub _cancel_task: Option<Task<()>>,
     _save_task: Option<Task<()>>,
     _draft_resolve_task: Option<Task<()>>,
@@ -322,6 +322,26 @@ pub struct TurnFields {
     pub turn_usage_baseline: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRestoreKind {
+    NewSession,
+    RestoredWithHistory,
+    ResumedWithoutHistory,
+}
+
+impl SessionRestoreKind {
+    pub fn is_partial_resume(self) -> bool {
+        matches!(self, Self::ResumedWithoutHistory)
+    }
+
+    pub fn tab_tooltip_suffix(self) -> Option<&'static str> {
+        match self {
+            Self::ResumedWithoutHistory => Some("partial resume; previous messages unavailable"),
+            Self::NewSession | Self::RestoredWithHistory => None,
+        }
+    }
+}
+
 fn next_turn_token_count(
     current_turn_tokens: u64,
     usage: &acp_thread::TokenUsage,
@@ -356,7 +376,7 @@ impl ThreadView {
         list_state: ListState,
         prompt_capabilities: Arc<RwLock<PromptCapabilities>>,
         available_commands: Arc<RwLock<Vec<agent_client_protocol::AvailableCommand>>>,
-        resumed_without_history: bool,
+        session_restore_kind: SessionRestoreKind,
         project: WeakEntity<Project>,
         thread_store: Option<Entity<ThreadStore>>,
         history: Entity<ThreadHistory>,
@@ -504,7 +524,7 @@ impl ThreadView {
             list_state,
             prompt_capabilities,
             available_commands,
-            resumed_without_history,
+            session_restore_kind,
             _subscriptions: subscriptions,
             permission_dropdown_handle: PopoverMenuHandle::default(),
             permission_selections: HashMap::default(),
@@ -8441,7 +8461,7 @@ impl ThreadView {
     }
 
     fn render_resume_notice(_cx: &Context<Self>) -> AnyElement {
-        let description = "This agent does not support viewing previous messages. However, your session will still continue from where you last left off.";
+        let description = "This agent resumed the session state, but it cannot reload previous messages. The conversation will continue from the prior state without replaying the old transcript.";
 
         div()
             .px_2()
@@ -8452,7 +8472,7 @@ impl ThreadView {
                 Callout::new()
                     .severity(Severity::Info)
                     .icon(IconName::Info)
-                    .title("Resumed Session")
+                    .title("Partial Session Resume")
                     .description(description),
             )
             .into_any_element()
@@ -8790,7 +8810,7 @@ impl Render for ThreadView {
         let conversation_content = {
             let content = v_flex()
                 .when(!v2_empty_state, |this| this.flex_1().size_full())
-                .when(self.resumed_without_history, |this| {
+                .when(self.session_restore_kind.is_partial_resume(), |this| {
                     this.child(Self::render_resume_notice(cx))
                 });
             if has_messages {
