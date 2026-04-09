@@ -1,8 +1,88 @@
-use acp_thread::{AgentSessionInfo, AgentSessionList, AgentSessionListRequest, SessionListUpdate};
+use acp_thread::{
+    AgentSessionInfo, AgentSessionList, AgentSessionListRequest, AgentSessionListResponse,
+    SessionListUpdate,
+};
+use agent::ThreadStore;
 use agent_client_protocol as acp;
-use gpui::{App, Task};
-use std::rc::Rc;
-use ui::prelude::*;
+use gpui::{App, Context, Entity, Subscription, Task};
+use std::{any::Any, rc::Rc};
+
+pub(crate) fn thread_store_session_list(
+    thread_store: Entity<ThreadStore>,
+    cx: &mut App,
+) -> Rc<dyn AgentSessionList> {
+    Rc::new(ThreadStoreSessionList::new(thread_store, cx))
+}
+
+struct ThreadStoreSessionList {
+    thread_store: Entity<ThreadStore>,
+    updates_tx: smol::channel::Sender<SessionListUpdate>,
+    updates_rx: smol::channel::Receiver<SessionListUpdate>,
+    _subscription: Subscription,
+}
+
+impl ThreadStoreSessionList {
+    fn new(thread_store: Entity<ThreadStore>, cx: &mut App) -> Self {
+        let (tx, rx) = smol::channel::unbounded();
+        let refresh_tx = tx.clone();
+        let subscription = cx.observe(&thread_store, move |_, _| {
+            refresh_tx.try_send(SessionListUpdate::Refresh).ok();
+        });
+
+        Self {
+            thread_store,
+            updates_tx: tx,
+            updates_rx: rx,
+            _subscription: subscription,
+        }
+    }
+}
+
+impl AgentSessionList for ThreadStoreSessionList {
+    fn list_sessions(
+        &self,
+        _request: AgentSessionListRequest,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<AgentSessionListResponse>> {
+        let sessions = self
+            .thread_store
+            .read(cx)
+            .entries()
+            .map(|entry| AgentSessionInfo::from(&entry))
+            .collect();
+        Task::ready(Ok(AgentSessionListResponse::new(sessions)))
+    }
+
+    fn supports_delete(&self) -> bool {
+        true
+    }
+
+    fn delete_session(
+        &self,
+        session_id: &acp::SessionId,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        self.thread_store
+            .update(cx, |store, cx| store.delete_thread(session_id.clone(), cx))
+    }
+
+    fn delete_sessions(&self, cx: &mut App) -> Task<anyhow::Result<()>> {
+        self.thread_store
+            .update(cx, |store, cx| store.delete_threads(cx))
+    }
+
+    fn watch(&self, _cx: &mut App) -> Option<smol::channel::Receiver<SessionListUpdate>> {
+        Some(self.updates_rx.clone())
+    }
+
+    fn notify_refresh(&self) {
+        self.updates_tx.try_send(SessionListUpdate::Refresh).ok();
+    }
+
+    fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
+        self
+    }
+}
 
 pub struct ThreadHistory {
     session_list: Option<Rc<dyn AgentSessionList>>,
@@ -20,6 +100,29 @@ impl ThreadHistory {
             _watch_task: None,
         };
         this.set_session_list_impl(session_list, cx);
+        this
+    }
+
+    pub(crate) fn from_thread_store(
+        thread_store: Entity<ThreadStore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            session_list: None,
+            sessions: Vec::new(),
+            _refresh_task: Task::ready(()),
+            _watch_task: None,
+        };
+        this.set_session_list_impl(
+            Some(thread_store_session_list(thread_store.clone(), cx)),
+            cx,
+        );
+        this.sessions = thread_store
+            .read(cx)
+            .entries()
+            .map(|entry| AgentSessionInfo::from(&entry))
+            .collect();
+        cx.notify();
         this
     }
 
@@ -253,7 +356,7 @@ impl ThreadHistory {
 mod tests {
     use super::*;
     use acp_thread::AgentSessionListResponse;
-    use gpui::TestAppContext;
+    use gpui::{AppContext, TestAppContext};
     use std::{
         any::Any,
         sync::{Arc, Mutex},

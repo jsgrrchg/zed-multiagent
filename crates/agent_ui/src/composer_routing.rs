@@ -270,13 +270,27 @@ fn restore_last_active(
         .map(|surface| surface.panel.clone())
         .or_else(|| ensure_panel(workspace, window, cx, false))?;
 
-    let restored = panel.update(cx, |panel, cx| match routing {
-        FocusComposerRouting::AgentPanel => panel.restore_last_active_composer_in_panel(window, cx),
-        FocusComposerRouting::Auto | FocusComposerRouting::CurrentSurface => {
-            panel.restore_last_active_composer_in_workspace(window, cx)
-                || panel.restore_last_active_composer_in_panel(window, cx)
+    let restored = match routing {
+        FocusComposerRouting::AgentPanel => {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel.update(cx, |panel, cx| {
+                panel.restore_last_active_composer_in_panel(window, cx)
+            })
         }
-    });
+        FocusComposerRouting::Auto | FocusComposerRouting::CurrentSurface => {
+            let restored_in_workspace = panel.update(cx, |panel, cx| {
+                panel.restore_last_active_composer_in_workspace(window, cx)
+            });
+            if restored_in_workspace {
+                true
+            } else {
+                workspace.focus_panel::<AgentPanel>(window, cx);
+                panel.update(cx, |panel, cx| {
+                    panel.restore_last_active_composer_in_panel(window, cx)
+                })
+            }
+        }
+    };
 
     restored.then_some(FocusResolution {
         target: match routing {

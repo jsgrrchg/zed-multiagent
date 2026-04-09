@@ -693,6 +693,7 @@ impl HistoryEntryElement {
 impl RenderOnce for HistoryEntryElement {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let id = ElementId::Name(self.entry.session_id.0.clone().into());
+        let debug_selector = format!("HISTORY-{}", self.entry.session_id.0);
         let title = thread_title(&self.entry);
         let formatted_time = self
             .entry
@@ -713,74 +714,77 @@ impl RenderOnce for HistoryEntryElement {
             })
             .unwrap_or_else(|| "Unknown".to_string());
 
-        ListItem::new(id)
-            .rounded()
-            .toggle_state(self.selected)
-            .spacing(ListItemSpacing::Sparse)
-            .start_slot(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_between()
-                    .child(Label::new(title).size(LabelSize::Small).truncate())
-                    .child(
-                        Label::new(formatted_time)
-                            .color(Color::Muted)
-                            .size(LabelSize::XSmall),
-                    ),
-            )
-            .on_hover(self.on_hover)
-            .end_slot::<IconButton>(if (self.hovered || self.selected) && self.supports_delete {
-                Some(
-                    IconButton::new("delete", IconName::Trash)
-                        .shape(IconButtonShape::Square)
-                        .icon_size(IconSize::XSmall)
-                        .icon_color(Color::Muted)
-                        .tooltip(move |_window, cx| {
-                            Tooltip::for_action("Delete", &RemoveSelectedThread, cx)
-                        })
-                        .on_click({
-                            let thread_view = self.thread_view.clone();
-                            let session_id = self.entry.session_id.clone();
-
-                            move |_event, _window, cx| {
-                                if let Some(thread_view) = thread_view.upgrade() {
-                                    thread_view.update(cx, |thread_view, cx| {
-                                        thread_view.delete_history_entry(&session_id, cx);
-                                    });
-                                }
-                            }
-                        }),
+        div().debug_selector(|| debug_selector).child(
+            ListItem::new(id)
+                .rounded()
+                .toggle_state(self.selected)
+                .spacing(ListItemSpacing::Sparse)
+                .start_slot(
+                    h_flex()
+                        .w_full()
+                        .gap_2()
+                        .justify_between()
+                        .child(Label::new(title).size(LabelSize::Small).truncate())
+                        .child(
+                            Label::new(formatted_time)
+                                .color(Color::Muted)
+                                .size(LabelSize::XSmall),
+                        ),
                 )
-            } else {
-                None
-            })
-            .on_click({
-                let agent = self.agent.clone();
-                let thread_view = self.thread_view.clone();
-                let entry = self.entry;
+                .on_hover(self.on_hover)
+                .end_slot::<IconButton>(
+                    if (self.hovered || self.selected) && self.supports_delete {
+                        Some(
+                            IconButton::new("delete", IconName::Trash)
+                                .shape(IconButtonShape::Square)
+                                .icon_size(IconSize::XSmall)
+                                .icon_color(Color::Muted)
+                                .tooltip(move |_window, cx| {
+                                    Tooltip::for_action("Delete", &RemoveSelectedThread, cx)
+                                })
+                                .on_click({
+                                    let thread_view = self.thread_view.clone();
+                                    let session_id = self.entry.session_id.clone();
 
-                move |_event, window, cx| {
-                    if let Some(workspace) = thread_view
-                        .upgrade()
-                        .and_then(|view| view.read(cx).workspace().upgrade())
-                    {
-                        if let Some(panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
-                            panel.update(cx, |panel, cx| {
-                                panel.load_agent_thread(
-                                    agent.clone(),
-                                    entry.session_id.clone(),
-                                    entry.cwd.clone(),
-                                    entry.title.clone(),
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            });
+                                    move |_event, _window, cx| {
+                                        if let Some(thread_view) = thread_view.upgrade() {
+                                            thread_view.update(cx, |thread_view, cx| {
+                                                thread_view.delete_history_entry(&session_id, cx);
+                                            });
+                                        }
+                                    }
+                                }),
+                        )
+                    } else {
+                        None
+                    },
+                )
+                .on_click({
+                    let agent = self.agent.clone();
+                    let thread_view = self.thread_view.clone();
+                    let entry = self.entry;
+
+                    move |_event, window, cx| {
+                        if let Some(workspace) = thread_view
+                            .upgrade()
+                            .and_then(|view| view.read(cx).workspace().upgrade())
+                        {
+                            let panel = workspace.read(cx).panel::<AgentPanel>(cx);
+                            if let Some(panel) = panel {
+                                panel.update(cx, |panel, cx| {
+                                    panel.open_history_entry_in_workspace(
+                                        agent.clone(),
+                                        &entry,
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
                         }
                     }
-                }
-            })
+                }),
+        )
     }
 }
 

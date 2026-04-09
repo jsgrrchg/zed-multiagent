@@ -279,7 +279,7 @@ fn open_thread(
 
     // Right now we only support loading threads in the native agent
     panel.update(cx, |panel, cx| {
-        panel.load_agent_thread(
+        panel.load_agent_thread_in_workspace(
             Agent::NativeAgent,
             id,
             None,

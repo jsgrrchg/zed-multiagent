@@ -1673,7 +1673,7 @@ impl Sidebar {
 
         if let Some(agent_panel) = workspace.read(cx).panel::<AgentPanel>(cx) {
             agent_panel.update(cx, |panel, cx| {
-                panel.load_agent_thread(
+                panel.load_agent_thread_in_workspace(
                     agent,
                     session_info.session_id,
                     session_info.cwd,
@@ -1782,7 +1782,9 @@ impl Sidebar {
                     let cwd = session_info.cwd.clone();
                     let title = session_info.title.clone();
                     agent_panel.update(cx, |panel, cx| {
-                        panel.load_agent_thread(agent, session_id, cwd, title, true, window, cx);
+                        panel.load_agent_thread_in_workspace(
+                            agent, session_id, cwd, title, true, window, cx,
+                        );
                     });
                 }
             })

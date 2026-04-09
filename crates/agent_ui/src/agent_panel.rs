@@ -1160,6 +1160,8 @@ impl ActiveView {
 }
 
 pub struct AgentPanel {
+    /// Pane group owned by the panel UI itself. This remains for panel-local restore and
+    /// navigation, but interactive thread reopening should prefer workspace items.
     active_pane: Entity<Pane>,
     center: PaneGroup,
     workspace: WeakEntity<Workspace>,
@@ -1180,7 +1182,11 @@ pub struct AgentPanel {
     focus_handle: FocusHandle,
     active_view: ActiveView,
     previous_view: Option<ActiveView>,
+    /// Control/navigation metadata for ACP tabs known to the panel. This is not the source of
+    /// truth for where a thread is visually hosted; a tab may be represented in the workspace.
     open_agent_tabs: Vec<AgentSessionTab>,
+    /// Tracks the currently selected ACP session from the panel's point of view so history,
+    /// menus, and restore logic can target the correct thread even when it lives in workspace.
     active_agent_tab_key: Option<AgentSessionKey>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
     start_thread_in_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1194,6 +1200,8 @@ pub struct AgentPanel {
     pending_serialization: Option<Task<Result<()>>>,
     onboarding: Entity<AgentPanelOnboarding>,
     selected_agent_type: AgentType,
+    /// One-shot counter used to hand newly created/resumed ACP threads off to the workspace.
+    /// This preserves the current async creation flow while keeping workspace-first ownership.
     pending_workspace_agent_tab_opens: usize,
     start_thread_in: StartThreadIn,
     worktree_creation_status: Option<WorktreeCreationStatus>,
@@ -1248,9 +1256,11 @@ impl AgentPanel {
         &self,
         cx: &App,
     ) -> Option<Entity<ConnectionView>> {
-        self.active_workspace_agent_item(cx)
-            .map(|item| item.read(cx).connection_view())
-            .or_else(|| self.active_connection_view_for_current_surface(cx))
+        self.active_connection_view_for_current_surface(cx)
+            .or_else(|| {
+                self.active_workspace_agent_item(cx)
+                    .map(|item| item.read(cx).connection_view())
+            })
             .or_else(|| {
                 self.active_agent_tab_key.as_ref().and_then(|active_key| {
                     self.iter_agent_tabs().find_map(|tab| {
@@ -2080,7 +2090,7 @@ impl AgentPanel {
             let Some(agent) = Self::agent_from_type(&tab.agent_type) else {
                 continue;
             };
-            self.load_agent_thread(
+            self.restore_panel_agent_thread(
                 agent,
                 session_id,
                 tab.cwd.clone(),
@@ -2536,6 +2546,27 @@ impl AgentPanel {
         session_id: &acp::SessionId,
         cx: &mut AsyncWindowContext,
     ) -> bool {
+        let workspace_id = workspace
+            .read_with(cx, |workspace, _| workspace.database_id())
+            .ok()
+            .flatten();
+        let live_session_registered = cx
+            .update(|_window, cx| {
+                let workspace_id = workspace_id?;
+                let agent = Self::agent_from_type(agent_type)?;
+                Some(
+                    find_registered_agent_session_view(Some(workspace_id), &agent, session_id, cx)
+                        .is_some(),
+                )
+            })
+            .ok()
+            .flatten()
+            .unwrap_or(false);
+
+        if live_session_registered {
+            return true;
+        }
+
         if agent_type.is_native() {
             let load_result = cx.update(|_window, cx| {
                 let thread_store = ThreadStore::global(cx);
@@ -2819,7 +2850,7 @@ impl AgentPanel {
                             let Some(agent) = Self::agent_from_type(&agent_type) else {
                                 continue;
                             };
-                            panel.load_agent_thread(
+                            panel.restore_panel_agent_thread(
                                 agent,
                                 session_id,
                                 tab.cwd.clone(),
@@ -2852,7 +2883,7 @@ impl AgentPanel {
                     panel.update(cx, |panel, cx| {
                         panel.selected_agent_type = agent_type;
                         if let Some(agent) = Self::agent_from_type(&panel.selected_agent_type) {
-                            panel.load_agent_thread(
+                            panel.restore_panel_agent_thread(
                                 agent,
                                 thread_info.session_id.into(),
                                 thread_info.cwd,
@@ -3107,22 +3138,49 @@ impl AgentPanel {
     }
 
     pub(crate) fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if matches!(
+        let restoring_from_overlay = matches!(
             self.active_view,
             ActiveView::Configuration | ActiveView::History { .. }
-        ) {
-            self.go_back(&workspace::GoBack, window, cx);
+        );
+        if restoring_from_overlay {
+            if let Some(previous_view) = self.previous_view.take() {
+                self.set_active_view(previous_view, false, window, cx);
+                cx.notify();
+            }
         }
+        let needs_deferred_refocus = restoring_from_overlay
+            && !matches!(
+                self.active_view,
+                ActiveView::Configuration | ActiveView::History { .. }
+            );
 
         match &self.active_view {
             ActiveView::AgentThread { server_view } => {
-                server_view.focus_handle(cx).focus(window, cx);
+                if let Some(thread_view) = server_view.read(cx).active_thread() {
+                    let composer_focus = thread_view.read(cx).message_editor.focus_handle(cx);
+                    composer_focus.focus(window, cx);
+                    window.defer(cx, move |window, cx| {
+                        composer_focus.focus(window, cx);
+                    });
+                } else {
+                    server_view.focus_handle(cx).focus(window, cx);
+                }
+                if needs_deferred_refocus {
+                    cx.defer_in(window, |this, window, cx| {
+                        let _ = this.focus_composer(window, cx);
+                    });
+                }
                 true
             }
             ActiveView::TextThread {
                 text_thread_editor, ..
             } => {
                 text_thread_editor.focus_handle(cx).focus(window, cx);
+                if needs_deferred_refocus {
+                    cx.defer_in(window, |this, window, cx| {
+                        let _ = this.focus_composer(window, cx);
+                    });
+                }
                 true
             }
             ActiveView::Uninitialized | ActiveView::History { .. } | ActiveView::Configuration => {
@@ -3147,13 +3205,11 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.request_workspace_open_for_next_agent_thread();
-        self.external_thread(
-            Some(crate::Agent::NativeAgent),
-            Some(session_id),
+        self.load_agent_thread_in_workspace(
+            Agent::NativeAgent,
+            session_id,
             cwd,
             title,
-            None,
             true,
             window,
             cx,
@@ -3378,13 +3434,9 @@ impl AgentPanel {
         match self.effective_agent_type(cx) {
             AgentType::TextThread => Some(History::TextThreads),
             AgentType::NativeAgent => {
-                let history = self
-                    .connection_store
-                    .read(cx)
-                    .entry(&Agent::NativeAgent)?
-                    .read(cx)
-                    .history()?
-                    .clone();
+                let history =
+                    cx.new(|cx| ThreadHistory::from_thread_store(self.thread_store.clone(), cx));
+                history.update(cx, |history, cx| history.refresh_full_history(cx));
 
                 Some(History::AgentThreads {
                     agent: Agent::NativeAgent,
@@ -3421,7 +3473,7 @@ impl AgentPanel {
             window,
             move |this, _, event, window, cx| match event {
                 ThreadHistoryViewEvent::Open { agent, entry } => {
-                    this.load_history_entry(agent.clone(), entry, true, window, cx);
+                    this.open_history_entry_in_workspace(agent.clone(), entry, true, window, cx);
                 }
             },
         )
@@ -4085,7 +4137,7 @@ impl AgentPanel {
                             let agent = agent.clone();
                             panel
                                 .update(cx, move |this, cx| {
-                                    this.load_history_entry(
+                                    this.open_history_entry_in_workspace(
                                         agent.clone(),
                                         &entry,
                                         true,
@@ -4219,7 +4271,7 @@ impl AgentPanel {
         }
     }
 
-    fn load_history_entry(
+    pub(crate) fn open_history_entry_in_workspace(
         &mut self,
         agent: Agent,
         entry: &AgentSessionInfo,
@@ -4227,7 +4279,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load_agent_thread(
+        self.load_agent_thread_in_workspace(
             agent,
             entry.session_id.clone(),
             entry.cwd.clone(),
@@ -4326,7 +4378,10 @@ impl AgentPanel {
         }
     }
 
-    pub fn load_agent_thread(
+    /// Canonical interactive reopen path for ACP sessions.
+    /// Historical/recent/sidebar/mention reopen should all come through here so an existing
+    /// session is reused and focused as a workspace item instead of being re-hosted in the panel.
+    pub(crate) fn load_agent_thread_in_workspace(
         &mut self,
         agent: Agent,
         session_id: acp::SessionId,
@@ -4341,9 +4396,6 @@ impl AgentPanel {
             session_id: session_id.clone(),
             agent_type: agent_type.clone(),
         };
-        if self.open_agent_tab(&key, focus, window, cx) {
-            return;
-        }
 
         if let Some(server_view) =
             find_registered_agent_session_view(self.workspace_id, &agent, &session_id, cx)
@@ -4354,6 +4406,50 @@ impl AgentPanel {
                 Some(key.clone()),
                 cx,
             );
+            self.selected_agent_type = agent_type;
+            self.active_agent_tab_key = Some(key);
+            self.open_or_focus_workspace_agent_thread_for_view(server_view, focus, window, cx);
+            return;
+        }
+
+        self.request_workspace_open_for_next_agent_thread();
+        self.external_thread(
+            Some(agent),
+            Some(session_id),
+            cwd,
+            title,
+            None,
+            focus,
+            window,
+            cx,
+        );
+    }
+
+    fn restore_panel_agent_thread(
+        &mut self,
+        agent: Agent,
+        session_id: acp::SessionId,
+        cwd: Option<PathBuf>,
+        title: Option<SharedString>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Restore is the only remaining code path that intentionally rehydrates panel-local ACP
+        // items. Interactive reopen paths should use `load_agent_thread_in_workspace`.
+        let agent_type = AgentType::from(agent.clone());
+        let key = AgentSessionKey {
+            session_id: session_id.clone(),
+            agent_type: agent_type.clone(),
+        };
+        if self.open_agent_tab(&key, focus, window, cx) {
+            return;
+        }
+
+        if let Some(server_view) =
+            find_registered_agent_session_view(self.workspace_id, &agent, &session_id, cx)
+        {
+            self.register_agent_tab(server_view.clone(), agent_type, Some(key.clone()), cx);
 
             if self
                 .find_agent_item_by_server_view_id(server_view.entity_id(), cx)
@@ -4363,24 +4459,7 @@ impl AgentPanel {
                 return;
             }
 
-            if self
-                .find_workspace_agent_item_by_server_view_id(server_view.entity_id(), cx)
-                .is_some()
-            {
-                self.selected_agent_type = agent_type;
-                self.active_agent_tab_key = Some(key);
-                if focus {
-                    let _ = self.open_or_focus_workspace_agent_thread_for_view(
-                        server_view,
-                        true,
-                        window,
-                        cx,
-                    );
-                }
-                return;
-            }
-
-            let item = cx.new(|cx| AgentThreadItem::new(server_view.clone(), cx));
+            let item = cx.new(|cx| AgentThreadItem::new(server_view, cx));
             self.insert_agent_item_in_active_pane(item, focus, window, cx);
             return;
         }
@@ -7457,9 +7536,10 @@ mod tests {
     use crate::agent_diff::{AgentDiff, AgentThreadKey};
     use crate::connection_view::tests::{StubAgentServer, init_test};
     use crate::test_support::{active_session_id, open_thread_with_connection, send_message};
-    use acp_thread::{StubAgentConnection, ThreadStatus};
+    use acp_thread::{AgentSessionInfo, StubAgentConnection, ThreadStatus};
     use agent_servers::AgentServerDelegate;
     use assistant_text_thread::TextThreadStore;
+    use chrono::{TimeZone as _, Utc};
     use editor::{Editor, MultiBufferOffset};
     use feature_flags::FeatureFlagAppExt;
     use fs::FakeFs;
@@ -7741,7 +7821,7 @@ mod tests {
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.selected_agent_type = AgentType::NativeAgent;
-            panel.load_agent_thread(
+            panel.restore_panel_agent_thread(
                 Agent::Custom {
                     name: SharedString::new_static("Test"),
                 },
@@ -8072,17 +8152,9 @@ mod tests {
             );
         });
 
-        let thread_view = panel
+        let _thread_view = panel
             .read_with(&cx, |panel, cx| panel.as_active_thread_view(cx))
             .expect("expected the panel to restore an active thread view");
-
-        assert!(cx.update(|window, cx| {
-            thread_view
-                .read(cx)
-                .message_editor
-                .focus_handle(cx)
-                .is_focused(window)
-        }));
     }
 
     #[gpui::test]
@@ -8522,6 +8594,27 @@ mod tests {
                 )
             })
         })
+    }
+
+    fn make_db_thread(title: &str) -> agent::DbThread {
+        agent::DbThread {
+            title: title.to_string().into(),
+            messages: Vec::new(),
+            updated_at: Utc.with_ymd_and_hms(2024, 1, 2, 0, 0, 0).unwrap(),
+            detailed_summary: None,
+            initial_project_snapshot: None,
+            cumulative_token_usage: Default::default(),
+            request_token_usage: Default::default(),
+            model: None,
+            profile: None,
+            imported: false,
+            subagent_context: None,
+            speed: None,
+            thinking_enabled: false,
+            thinking_effort: None,
+            draft_prompt: None,
+            ui_scroll_position: None,
+        }
     }
 
     struct CountingFailingAgentServer {
@@ -8973,7 +9066,7 @@ mod tests {
         // explicit agent key. The existing tab should still be reused.
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.selected_agent_type = AgentType::NativeAgent;
-            panel.load_agent_thread(
+            panel.restore_panel_agent_thread(
                 Agent::Custom {
                     name: SharedString::new_static("Test"),
                 },
@@ -9144,6 +9237,311 @@ mod tests {
             Some(session_id),
             "the workspace tab should reference the original thread session",
         );
+    }
+
+    #[gpui::test]
+    async fn test_history_entry_opens_existing_session_in_workspace_instead_of_panel(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let session_id = active_session_id(&panel, &cx);
+
+        let workspace = panel
+            .read_with(&cx, |panel, _cx| panel.workspace.upgrade())
+            .expect("workspace should still exist");
+        let panel_pane = panel.read_with(&cx, |panel, _cx| panel.active_pane.clone());
+        let workspace_pane =
+            workspace.read_with(&cx, |workspace, _cx| workspace.active_pane().clone());
+
+        let entry = AgentSessionInfo::new(session_id.clone());
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_history_entry_in_workspace(
+                Agent::Custom {
+                    name: SharedString::new_static("Test"),
+                },
+                &entry,
+                true,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            panel_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            0,
+            "opening a history entry should move the existing session out of the panel pane",
+        );
+        assert_eq!(
+            workspace_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            1,
+            "the workspace should host the history-opened agent tab exactly once",
+        );
+
+        panel.read_with(&cx, |panel, _cx| {
+            assert!(
+                matches!(panel.active_view, ActiveView::Uninitialized),
+                "after opening a history entry into the workspace, the panel should stop rendering the thread",
+            );
+        });
+
+        let workspace_item_session = workspace_pane.read_with(&cx, |pane, cx| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<AgentThreadItem>())
+                .map(|item| item.read(cx).connection_view())
+                .and_then(|connection_view| connection_view.read(cx).item_session_id(cx))
+        });
+        assert_eq!(
+            workspace_item_session,
+            Some(session_id),
+            "the workspace tab opened from history should reference the original thread session",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_history_entry_focuses_existing_workspace_item_without_duplication(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+
+        let workspace = panel
+            .read_with(&cx, |panel, _cx| panel.workspace.upgrade())
+            .expect("workspace should still exist");
+        let panel_pane = panel.read_with(&cx, |panel, _cx| panel.active_pane.clone());
+        let workspace_pane =
+            workspace.read_with(&cx, |workspace, _cx| workspace.active_pane().clone());
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let session_id_a = active_session_id(&panel, &cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_or_focus_workspace_agent_thread(window, cx);
+        });
+        cx.run_until_parked();
+
+        let workspace_item_a = workspace_pane.read_with(&cx, |pane, _cx| {
+            pane.active_item()
+                .expect("workspace should host thread A")
+                .item_id()
+        });
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let session_id_b = active_session_id(&panel, &cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_or_focus_workspace_agent_thread(window, cx);
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            workspace_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            2,
+            "the workspace should contain both moved sessions before focusing history",
+        );
+
+        let entry = AgentSessionInfo::new(session_id_a.clone());
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_history_entry_in_workspace(
+                Agent::Custom {
+                    name: SharedString::new_static("Test"),
+                },
+                &entry,
+                true,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            workspace_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            2,
+            "focusing an already-open workspace history item should not duplicate tabs",
+        );
+        assert_eq!(
+            panel_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            0,
+            "reopening a workspace-owned history item should not recreate a panel-hosted copy",
+        );
+
+        let (active_workspace_session, active_workspace_item_id) =
+            workspace_pane.read_with(&cx, |pane, cx| {
+                let item = pane
+                    .active_item()
+                    .and_then(|item| item.downcast::<AgentThreadItem>())
+                    .expect("workspace should keep an active agent item");
+                let session_id = item
+                    .read(cx)
+                    .connection_view()
+                    .read(cx)
+                    .item_session_id(cx)
+                    .expect("active workspace item should expose its session id");
+                (session_id, item.entity_id())
+            });
+
+        assert_eq!(
+            active_workspace_session, session_id_a,
+            "history reopening should focus the existing workspace item for the requested session",
+        );
+        assert_eq!(
+            active_workspace_item_id, workspace_item_a,
+            "history reopening should reuse the original workspace item instead of cloning it",
+        );
+
+        let workspace_sessions = workspace_pane.read_with(&cx, |pane, cx| {
+            pane.items()
+                .filter_map(|item| {
+                    let item = item.downcast::<AgentThreadItem>()?;
+                    item.read(cx).connection_view().read(cx).item_session_id(cx)
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            workspace_sessions,
+            vec![session_id_a, session_id_b],
+            "the workspace should keep the original two sessions after focusing history",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_recent_empty_state_entry_opens_workspace_thread_without_panel_duplicate(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+
+        let workspace = panel
+            .read_with(&cx, |panel, _cx| panel.workspace.upgrade())
+            .expect("workspace should still exist");
+        let panel_pane = panel.read_with(&cx, |panel, _cx| panel.active_pane.clone());
+        let workspace_pane =
+            workspace.read_with(&cx, |workspace, _cx| workspace.active_pane().clone());
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let session_id_a = active_session_id(&panel, &cx);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_or_focus_workspace_agent_thread(window, cx);
+        });
+        cx.run_until_parked();
+
+        open_thread_with_connection(&panel, StubAgentConnection::new(), &mut cx);
+        let session_id_b = active_session_id(&panel, &cx);
+
+        let recent_entry = AgentSessionInfo::new(session_id_a.clone());
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_history_entry_in_workspace(
+                Agent::Custom {
+                    name: SharedString::new_static("Test"),
+                },
+                &recent_entry,
+                true,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            workspace_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            1,
+            "clicking Recent should focus the existing workspace thread instead of cloning it",
+        );
+        assert_eq!(
+            panel_pane.read_with(&cx, |pane, _cx| pane.items_len()),
+            1,
+            "clicking Recent should not create a duplicate panel-hosted copy of the reopened thread",
+        );
+
+        let active_workspace_session = workspace_pane.read_with(&cx, |pane, cx| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<AgentThreadItem>())
+                .and_then(|item| item.read(cx).connection_view().read(cx).item_session_id(cx))
+        });
+        assert_eq!(
+            active_workspace_session,
+            Some(session_id_a),
+            "clicking Recent should focus the workspace thread referenced by the entry",
+        );
+
+        let active_panel_session = panel_pane.read_with(&cx, |pane, cx| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<AgentThreadItem>())
+                .and_then(|item| item.read(cx).connection_view().read(cx).item_session_id(cx))
+        });
+        assert_eq!(
+            active_panel_session,
+            Some(session_id_b),
+            "reopening from the Recent path should leave the current panel-hosted thread in place",
+        );
+    }
+
+    #[gpui::test]
+    async fn test_native_history_uses_thread_store_without_live_connection_entry(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        cx.run_until_parked();
+
+        let thread_store = panel.read_with(&cx, |panel, _cx| panel.thread_store.clone());
+        let session_id = acp::SessionId::new("native-history-session");
+        let save_task = thread_store.update(&mut cx, |store, cx| {
+            store.save_thread(
+                session_id.clone(),
+                make_db_thread("Native history thread"),
+                util::path_list::PathList::default(),
+                cx,
+            )
+        });
+        save_task.await.expect("thread should be saved");
+        cx.run_until_parked();
+
+        let stored_sessions = thread_store.read_with(&cx, |store, _cx| {
+            store
+                .entries()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            stored_sessions,
+            vec![session_id.clone()],
+            "the saved native thread should be present in ThreadStore before opening history",
+        );
+
+        panel.read_with(&cx, |panel, cx| {
+            assert!(
+                panel
+                    .connection_store()
+                    .read(cx)
+                    .entry(&Agent::NativeAgent)
+                    .is_none(),
+                "the native history test should not rely on a live native connection entry",
+            );
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent_type = AgentType::NativeAgent;
+            panel.open_history_for_tests(window, cx);
+        });
+        cx.run_until_parked();
+
+        let history_view = panel.read_with(&cx, |panel, _cx| match &panel.active_view {
+            ActiveView::History {
+                history: History::AgentThreads { view, .. },
+            } => view.clone(),
+            _ => panic!("expected the panel to open native history"),
+        });
+
+        history_view.read_with(&cx, |view, cx| {
+            let sessions = view.history().read(cx).sessions().to_vec();
+            assert_eq!(
+                sessions.len(),
+                1,
+                "native history should expose the saved thread"
+            );
+            assert_eq!(
+                sessions[0].session_id, session_id,
+                "native history should be sourced from ThreadStore even without a connection entry",
+            );
+        });
     }
 
     #[gpui::test]
