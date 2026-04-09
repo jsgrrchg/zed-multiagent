@@ -29,6 +29,7 @@ Multiple agents (Claude, Codex, Gemini, or any ACP-compatible server) can run si
 
 - Configurable focus behavior: Auto / CurrentSurface / AgentPanel
 - Configurable fallback: RestoreLastActive / OpenPanel / NewThread / Noop
+- User-resizable composer
 - The composer always routes to the correct agent, even across split panes
 
 ### Architecture at a Glance
@@ -97,38 +98,39 @@ This fork tracks `zed-industries/zed` as `upstream` and syncs selectively:
 
 ### Implemented
 
-- Multiple simultaneous agent chats as workspace tabs
+- Multiple simultaneous agent chats as workspace tabs with split capabilities, able to read and edit files at the same time on the same workspace.
 - Split pane support within agent panel
-- Multi-source inline diff with source selector
+- Multi-source inline diff with source selector, conflict-aware unified review, and per-agent source switching
 - Full persistence and restoration across sessions
+- Validation during restore so unavailable custom agent sessions are skipped instead of being blindly reopened
 - External agent restart controls
 - Per-file line count stats in review view
 - Resizable message composer
 - Context window usage tracking for ACP agents (wired `UsageUpdate` events to display token consumption in the composer)
+- Per-thread context window usage tracking
+- Sidebar thread entries with live status and diff stats
 
 ### In Progress
 
 - Complete decoupling of ACP sessions from AgentPanel hosting
-- Zombie tab cleanup for dead connections
-- Tab state consistency hardening
-- Restoring AI chat history functionality.  
+- Zombie tab cleanup for dead connections beyond the current orphan/load-error cleanup
+- Tab state consistency hardening around pane ownership and rapid tab transitions
+- Restoring AI chat history functionality.
 
 ## Roadmap
 
 ### Near-term
 
-- **Panel decoupling** — AgentPanel becomes a pure navigation/control layer; all chat sessions live exclusively in workspace panes (no dual-state between `open_agent_tabs` and Pane items)
-- **Zombie tab cleanup** — Reactively remove tabs when their underlying connection dies, via `observe_release()` subscription
-- **Tab state hardening** — Fix race condition on rapid tab closes; use Pane as single source of truth for active tab
+- **Panel decoupling** — Finish the transition to workspace-owned chat sessions so `Pane` becomes the single source of truth and AgentPanel acts only as navigation/control UI
+- **Zombie tab cleanup** — Reactively remove tabs when their underlying connection dies, beyond the current cleanup for orphaned or permanently failed sessions
+- **Tab state hardening** — Eliminate remaining edge cases around rapid tab closes, focus restoration, and panel/workspace handoff
+- **Chat history restoration** — Bring back conversation history persistence so reopening a thread restores prior messages instead of starting from scratch
 
 ### Medium-term
 
-- **Usage quota indicators** — Show remaining quota / rate limit status for Claude and Codex directly in the agent tab bar or sidebar
-- **Agent sidebar cards** — Refactor the left sidebar to show a card per open agent, each displaying: active/inactive status, pending changes awaiting accept/reject, and a live preview when the agent is working (plan mode summary or a brief stream of the current chat response)
-- **Conflict detection** — Highlight when two agents edit overlapping lines in the same file, surfaced in the source selector
-- **Tab tearoff** — "Move to New Window" action to extract an agent tab into a separate window while keeping the same project context
+- **Agent sidebar cards** — Build on the current sidebar status/diff summaries with richer per-agent cards showing active/inactive state, pending reviewable changes, and a live preview when an agent is working
+- **Unified diff polish** — Improve inline decoration placement and other UX details in the multi-source review flow now that conflict-aware unified review is in place
 - **Tab overflow indicator** — Visual overflow control when more tabs are open than fit in the tab bar
-- **Custom agent restore validation** — Check if MCP server is still configured before restoring a custom agent tab
 
 ### Long-term / Exploratory
 
@@ -145,6 +147,6 @@ Same as upstream Zed — see [LICENSE](./LICENSE).
 
 ## Acknowledgments
 
-Built on top of the excellent work by the [Zed team](https://zed.dev). This fork exists for experimentation and personal use; it is not affiliated with Zed Industries.
+Built on top of the excellent work by the [Zed team](https://zed.dev). This fork exists for experimentation and personal use; it is not affiliated with Zed Industries, use under your own risk.
 
 For the original Zed documentation, see [README-ZED.md](./README-ZED.md).
