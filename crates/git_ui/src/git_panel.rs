@@ -631,6 +631,8 @@ pub struct GitPanel {
     new_count: usize,
     entry_count: usize,
     changes_count: usize,
+    tracked_added_lines: usize,
+    tracked_deleted_lines: usize,
     new_staged_count: usize,
     pending_commit: Option<Task<()>>,
     amend_pending: bool,
@@ -817,6 +819,8 @@ impl GitPanel {
                 new_count: 0,
                 new_staged_count: 0,
                 changes_count: 0,
+                tracked_added_lines: 0,
+                tracked_deleted_lines: 0,
                 pending_commit: None,
                 amend_pending: false,
                 original_commit_message: None,
@@ -3763,6 +3767,8 @@ impl GitPanel {
         self.conflicted_staged_count = 0;
         self.new_count = 0;
         self.tracked_count = 0;
+        self.tracked_added_lines = 0;
+        self.tracked_deleted_lines = 0;
         self.new_staged_count = 0;
         self.tracked_staged_count = 0;
         self.entry_count = 0;
@@ -3785,6 +3791,10 @@ impl GitPanel {
                 }
             } else {
                 self.tracked_count += 1;
+                if let Some(diff_stat) = status_entry.diff_stat {
+                    self.tracked_added_lines += diff_stat.added as usize;
+                    self.tracked_deleted_lines += diff_stat.deleted as usize;
+                }
                 if is_staging_or_staged {
                     self.tracked_staged_count += 1;
                 }
@@ -4232,18 +4242,37 @@ impl GitPanel {
                 .px_2()
                 .justify_between()
                 .child(
-                    panel_button(change_string)
-                        .color(Color::Muted)
-                        .tooltip(Tooltip::for_action_title_in(
-                            "Open Diff",
-                            &Diff,
-                            &self.focus_handle,
-                        ))
-                        .on_click(|_, _, cx| {
-                            cx.defer(|cx| {
-                                cx.dispatch_action(&Diff);
-                            })
-                        }),
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(
+                            panel_button(change_string)
+                                .color(Color::Muted)
+                                .tooltip(Tooltip::for_action_title_in(
+                                    "Open Diff",
+                                    &Diff,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(|_, _, cx| {
+                                    cx.defer(|cx| {
+                                        cx.dispatch_action(&Diff);
+                                    })
+                                }),
+                        )
+                        .when(
+                            GitPanelSettings::get_global(cx).diff_stats
+                                && (self.tracked_added_lines > 0 || self.tracked_deleted_lines > 0),
+                            |this| {
+                                this.child(
+                                    ui::DiffStat::new(
+                                        "tracked-summary-diff-stat",
+                                        self.tracked_added_lines,
+                                        self.tracked_deleted_lines,
+                                    )
+                                    .tooltip("Tracked files summary"),
+                                )
+                            },
+                        ),
                 )
                 .child(
                     h_flex()
