@@ -96,6 +96,7 @@ use crate::{
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
 const TOKEN_THRESHOLD: u64 = 250;
+const MAX_AGENT_TAB_TITLE_LEN: usize = 16;
 
 mod thread_view;
 pub use thread_view::*;
@@ -403,7 +404,11 @@ impl workspace::Item for AgentThreadItem {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        self.connection_view.read(cx).item_tab_title(cx)
+        util::truncate_and_trailoff(
+            &self.connection_view.read(cx).item_tab_title(cx),
+            MAX_AGENT_TAB_TITLE_LEN,
+        )
+        .into()
     }
 
     fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
@@ -4603,11 +4608,14 @@ pub(crate) mod tests {
                 .id
                 .clone()
         });
+        let expected_title = cx.read(|cx| connection_view.read(cx).item_tab_title(cx));
+        let expected_truncated: SharedString =
+            util::truncate_and_trailoff(&expected_title, MAX_AGENT_TAB_TITLE_LEN).into();
 
         cx.read(|cx| {
             let item = item.read(cx);
-            assert_eq!(item.tab_content_text(0, cx), "Test Thread");
-            assert_eq!(item.tab_tooltip_text(cx), Some("Test Thread".into()));
+            assert_eq!(item.tab_content_text(0, cx), expected_truncated);
+            assert_eq!(item.tab_tooltip_text(cx), Some(expected_title.clone()));
             assert_eq!(
                 item.focus_handle(cx),
                 connection_view.read(cx).focus_handle(cx)
@@ -4677,6 +4685,45 @@ pub(crate) mod tests {
                 item.read(cx).tab_tooltip_text(cx),
                 Some("Renamed Thread".into())
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_agent_thread_item_truncates_long_tab_title_but_keeps_full_tooltip(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+
+        let (connection_view, cx) =
+            setup_thread_view(StubAgentServer::default_response(), cx).await;
+        let item =
+            cx.update(|_window, cx| cx.new(|cx| AgentThreadItem::new(connection_view.clone(), cx)));
+
+        let long_title = "A very long restored thread title that should not stretch the tab";
+        let expected_truncated: SharedString =
+            util::truncate_and_trailoff(long_title, MAX_AGENT_TAB_TITLE_LEN).into();
+
+        let thread = cx.read(|cx| {
+            connection_view
+                .read(cx)
+                .active_thread()
+                .expect("No active thread")
+                .read(cx)
+                .thread
+                .clone()
+        });
+        cx.update(|_window, cx| {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .set_title(long_title.into(), cx)
+                    .detach_and_log_err(cx);
+            });
+        });
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            assert_eq!(item.read(cx).tab_content_text(0, cx), expected_truncated);
+            assert_eq!(item.read(cx).tab_tooltip_text(cx), Some(long_title.into()));
         });
     }
 
