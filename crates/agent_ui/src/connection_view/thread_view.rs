@@ -13,6 +13,7 @@ use language_model::{LanguageModelEffortLevel, Speed};
 use project::ProjectItem;
 use settings::{ThinkingBlockDisplay, update_settings_file};
 use ui::{ButtonLike, SplitButton, SplitButtonStyle, Tab};
+use util::paths::{PathStyle, PathWithPosition};
 use workspace::ItemHandle;
 use workspace::SERIALIZATION_THROTTLE_TIME;
 
@@ -9051,13 +9052,20 @@ pub(crate) fn open_link(
         cx.open_url(&url);
         return;
     };
+    let path_style = workspace.read(cx).path_style(cx);
 
-    if let Some(mention) = MentionUri::parse(&url, workspace.read(cx).path_style(cx)).log_err() {
+    if let Some(mention) = MentionUri::parse(&url, path_style).log_err() {
         if open_mention_link(mention, &workspace, window, cx) {
             return;
         }
     } else if let Some((abs_path, line_range)) = parse_absolute_path_link(&url) {
         if open_absolute_path(&workspace, abs_path, line_range, window, cx) {
+            return;
+        }
+    } else if let Some((project_path, position)) =
+        parse_relative_project_path_link(&url, path_style)
+    {
+        if open_relative_project_path(&workspace, project_path, position, window, cx) {
             return;
         }
     }
@@ -9157,6 +9165,19 @@ fn parse_absolute_path_link(url: &str) -> Option<(PathBuf, Option<RangeInclusive
     path.is_absolute().then_some((path, line_range))
 }
 
+fn parse_relative_project_path_link(url: &str, path_style: PathStyle) -> Option<(PathBuf, Point)> {
+    let url = url.trim();
+    if url.contains("://") || url.contains('#') || path_style.is_absolute(url) {
+        return None;
+    }
+
+    let parsed = PathWithPosition::parse_str(url);
+    let row = parsed.row?.checked_sub(1)?;
+    let column = parsed.column.unwrap_or(1).saturating_sub(1);
+
+    (parsed.path != PathBuf::from(url)).then_some((parsed.path, Point::new(row, column)))
+}
+
 /// Parses a line fragment like `L10`, `L10-L20`, or `10:1-20:5` into a
 /// 0-indexed inclusive line range. Column components (after `:`) are ignored.
 fn parse_line_fragment(fragment: &str) -> Option<RangeInclusive<u32>> {
@@ -9200,7 +9221,12 @@ fn open_absolute_path(
         });
         project_path.map(|project_path| workspace.open_path(project_path, None, true, window, cx))
     }) {
-        open_task_at_line(open_task, line_range, window, cx);
+        open_task_at_position(
+            open_task,
+            line_range.map(|line_range| Point::new(*line_range.start(), 0)),
+            window,
+            cx,
+        );
         return true;
     }
 
@@ -9216,17 +9242,41 @@ fn open_absolute_path(
             })?
             .await
     });
-    open_task_at_line(open_task, line_range, window, cx);
+    open_task_at_position(
+        open_task,
+        line_range.map(|line_range| Point::new(*line_range.start(), 0)),
+        window,
+        cx,
+    );
     true
 }
 
-fn open_task_at_line(
+fn open_relative_project_path(
+    workspace: &Entity<Workspace>,
+    path: PathBuf,
+    position: Point,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let Some(open_task) = workspace.update(cx, |workspace, cx| {
+        let project = workspace.project();
+        let project_path = project.read(cx).find_project_path(&path, cx)?;
+        Some(workspace.open_path(project_path, None, true, window, cx))
+    }) else {
+        return false;
+    };
+
+    open_task_at_position(open_task, Some(position), window, cx);
+    true
+}
+
+fn open_task_at_position(
     open_task: Task<anyhow::Result<Box<dyn ItemHandle>>>,
-    line_range: Option<RangeInclusive<u32>>,
+    position: Option<Point>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let Some(line_range) = line_range else {
+    let Some(position) = position else {
         open_task.detach_and_log_err(cx);
         return;
     };
@@ -9236,7 +9286,7 @@ fn open_task_at_line(
             let Some(editor) = open_task.await?.downcast::<Editor>() else {
                 return Ok(());
             };
-            let range = Point::new(*line_range.start(), 0)..Point::new(*line_range.start(), 0);
+            let range = position..position;
             editor
                 .update_in(cx, |editor, window, cx| {
                     editor.change_selections(
@@ -9276,6 +9326,30 @@ mod tests {
     #[test]
     fn test_parse_absolute_path_link_rejects_relative_paths() {
         assert_eq!(parse_absolute_path_link("thread_view.rs#L10"), None);
+    }
+
+    #[test]
+    fn test_parse_relative_project_path_link_supports_line_and_column() {
+        let (path, position) = parse_relative_project_path_link(
+            "crates/agent_ui/src/thread_view.rs:42:9",
+            PathStyle::Posix,
+        )
+        .unwrap();
+
+        assert_eq!(path, PathBuf::from("crates/agent_ui/src/thread_view.rs"));
+        assert_eq!(position, Point::new(41, 8));
+    }
+
+    #[test]
+    fn test_parse_relative_project_path_link_rejects_absolute_paths_and_urls() {
+        assert_eq!(
+            parse_relative_project_path_link("/tmp/thread_view.rs:42", PathStyle::Posix),
+            None
+        );
+        assert_eq!(
+            parse_relative_project_path_link("https://zed.dev/docs", PathStyle::Posix),
+            None
+        );
     }
 
     #[test]
@@ -9353,6 +9427,55 @@ mod tests {
                     .newest::<Point>(&editor.display_snapshot(cx))
                     .range(),
                 Point::new(1, 0)..Point::new(1, 0)
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_open_link_opens_relative_project_path(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            "/project",
+            json!({
+                "src": {
+                    "main.rs": "line one\nline two\n"
+                }
+            }),
+        )
+        .await;
+
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let workspace_handle = workspace.downgrade();
+
+        window
+            .update(cx, |_, window, cx| {
+                open_link("src/main.rs:2:3".into(), &workspace_handle, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.opened_url(), None);
+
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .downcast::<Editor>()
+                .unwrap()
+        });
+        editor.update(cx, |editor, cx| {
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<Point>(&editor.display_snapshot(cx))
+                    .range(),
+                Point::new(1, 2)..Point::new(1, 2)
             );
         });
     }

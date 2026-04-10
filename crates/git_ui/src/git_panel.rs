@@ -631,8 +631,8 @@ pub struct GitPanel {
     new_count: usize,
     entry_count: usize,
     changes_count: usize,
-    tracked_added_lines: usize,
-    tracked_deleted_lines: usize,
+    total_added_lines: usize,
+    total_deleted_lines: usize,
     new_staged_count: usize,
     pending_commit: Option<Task<()>>,
     amend_pending: bool,
@@ -819,8 +819,8 @@ impl GitPanel {
                 new_count: 0,
                 new_staged_count: 0,
                 changes_count: 0,
-                tracked_added_lines: 0,
-                tracked_deleted_lines: 0,
+                total_added_lines: 0,
+                total_deleted_lines: 0,
                 pending_commit: None,
                 amend_pending: false,
                 original_commit_message: None,
@@ -3767,8 +3767,8 @@ impl GitPanel {
         self.conflicted_staged_count = 0;
         self.new_count = 0;
         self.tracked_count = 0;
-        self.tracked_added_lines = 0;
-        self.tracked_deleted_lines = 0;
+        self.total_added_lines = 0;
+        self.total_deleted_lines = 0;
         self.new_staged_count = 0;
         self.tracked_staged_count = 0;
         self.entry_count = 0;
@@ -3791,13 +3791,14 @@ impl GitPanel {
                 }
             } else {
                 self.tracked_count += 1;
-                if let Some(diff_stat) = status_entry.diff_stat {
-                    self.tracked_added_lines += diff_stat.added as usize;
-                    self.tracked_deleted_lines += diff_stat.deleted as usize;
-                }
                 if is_staging_or_staged {
                     self.tracked_staged_count += 1;
                 }
+            }
+
+            if let Some(diff_stat) = status_entry.diff_stat {
+                self.total_added_lines += diff_stat.added as usize;
+                self.total_deleted_lines += diff_stat.deleted as usize;
             }
         }
     }
@@ -4261,15 +4262,15 @@ impl GitPanel {
                         )
                         .when(
                             GitPanelSettings::get_global(cx).diff_stats
-                                && (self.tracked_added_lines > 0 || self.tracked_deleted_lines > 0),
+                                && (self.total_added_lines > 0 || self.total_deleted_lines > 0),
                             |this| {
                                 this.child(
                                     ui::DiffStat::new(
-                                        "tracked-summary-diff-stat",
-                                        self.tracked_added_lines,
-                                        self.tracked_deleted_lines,
+                                        "changes-summary-diff-stat",
+                                        self.total_added_lines,
+                                        self.total_deleted_lines,
                                     )
-                                    .tooltip("Tracked files summary"),
+                                    .tooltip("Changes summary"),
                                 )
                             },
                         ),
@@ -6506,7 +6507,7 @@ fn format_git_error_toast_message(error: &anyhow::Error) -> String {
 mod tests {
     use git::{
         repository::repo_path,
-        status::{StatusCode, UnmergedStatus, UnmergedStatusCode},
+        status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
     };
     use gpui::{TestAppContext, UpdateGlobal, VisualTestContext, px};
     use indoc::indoc;
@@ -6530,6 +6531,89 @@ mod tests {
             theme::init(LoadThemes::JustBase, cx);
             editor::init(cx);
             crate::init(cx);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_update_counts_sums_diff_stats_for_all_visible_changes(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            "/project",
+            json!({
+                ".git": {},
+                "tracked.rs": "fn tracked() {}\n",
+                "new.rs": "fn new_file() {}\n",
+                "conflict.rs": "conflict\n"
+            }),
+        )
+        .await;
+
+        fs.set_status_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("tracked.rs", StatusCode::Modified.worktree())],
+        );
+
+        let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+
+        let panel = workspace.update_in(cx, GitPanel::new);
+
+        let handle = cx.update_window_entity(&panel, |panel, _, _| {
+            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+        });
+        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+        handle.await;
+
+        let active_repository = panel
+            .read_with(cx, |panel, _| panel.active_repository.clone())
+            .expect("expected active repository");
+
+        panel.update_in(cx, |panel, _, cx| {
+            panel.entries = vec![
+                GitListEntry::Status(GitStatusEntry {
+                    repo_path: repo_path("tracked.rs"),
+                    status: StatusCode::Modified.worktree(),
+                    staging: StageStatus::Unstaged,
+                    diff_stat: Some(DiffStat {
+                        added: 2,
+                        deleted: 1,
+                    }),
+                }),
+                GitListEntry::Status(GitStatusEntry {
+                    repo_path: repo_path("new.rs"),
+                    status: FileStatus::Untracked,
+                    staging: StageStatus::Unstaged,
+                    diff_stat: Some(DiffStat {
+                        added: 3,
+                        deleted: 0,
+                    }),
+                }),
+                GitListEntry::Status(GitStatusEntry {
+                    repo_path: repo_path("conflict.rs"),
+                    status: FileStatus::Unmerged(UnmergedStatus {
+                        first_head: UnmergedStatusCode::Updated,
+                        second_head: UnmergedStatusCode::Updated,
+                    }),
+                    staging: StageStatus::Unstaged,
+                    diff_stat: Some(DiffStat {
+                        added: 4,
+                        deleted: 2,
+                    }),
+                }),
+            ];
+            panel.update_counts(active_repository.read(cx));
+        });
+
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.total_added_lines, 9);
+            assert_eq!(panel.total_deleted_lines, 3);
         });
     }
 
