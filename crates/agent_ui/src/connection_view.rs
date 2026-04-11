@@ -1715,6 +1715,10 @@ impl ConnectionView {
         &self.connection_key
     }
 
+    pub fn agent_key(&self) -> &Agent {
+        &self.connection_key
+    }
+
     pub fn title(&self, cx: &App) -> SharedString {
         match &self.server_state {
             ServerState::Connected(_) => self
