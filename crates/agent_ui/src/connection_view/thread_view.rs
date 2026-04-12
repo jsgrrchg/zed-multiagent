@@ -1564,11 +1564,6 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_v2_empty_state(cx) {
-            cx.stop_propagation();
-            return;
-        }
-
         let height = self
             .message_editor_resize
             .manual_height
@@ -1590,13 +1585,7 @@ impl ThreadView {
     }
 
     fn sync_message_editor_mode(&mut self, cx: &mut Context<Self>) {
-        let mode = if self.is_v2_empty_state(cx) {
-            EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: false,
-                show_active_line_background: false,
-                sizing_behavior: SizingBehavior::Default,
-            }
-        } else if self.message_editor_resize.manual_height.is_some() {
+        let mode = if self.message_editor_resize.manual_height.is_some() {
             EditorMode::Full {
                 scale_ui_elements_with_buffer_font_size: false,
                 show_active_line_background: false,
@@ -1612,10 +1601,6 @@ impl ThreadView {
 
         self.message_editor
             .update(cx, |editor, cx| editor.set_mode(mode, cx));
-    }
-
-    fn is_v2_empty_state(&self, cx: &App) -> bool {
-        cx.has_flag::<AgentV2FeatureFlag>() && self.list_state.item_count() == 0
     }
 
     fn default_message_editor_height(&self, window: &Window) -> Pixels {
@@ -1666,10 +1651,6 @@ impl ThreadView {
             return;
         }
 
-        if self.is_v2_empty_state(cx) {
-            return;
-        }
-
         let Some(start_height) = self.message_editor_resize.drag_start_height else {
             return;
         };
@@ -1693,7 +1674,7 @@ impl ThreadView {
         position_y: Pixels,
         cx: &mut Context<Self>,
     ) {
-        if owner != cx.entity_id() || self.is_v2_empty_state(cx) {
+        if owner != cx.entity_id() {
             return;
         }
 
@@ -3321,9 +3302,7 @@ impl ThreadView {
 
         let focus_handle = self.message_editor.focus_handle(cx);
         let editor_bg_color = cx.theme().colors().editor_background;
-        let v2_empty_state = self.is_v2_empty_state(cx);
-        let editor_is_resized =
-            !v2_empty_state && self.message_editor_resize.manual_height.is_some();
+        let editor_is_resized = self.message_editor_resize.manual_height.is_some();
         let resize_handle_drag = DraggedMessageEditorResizeHandle {
             owner: cx.entity_id(),
         };
@@ -3354,100 +3333,86 @@ impl ThreadView {
             .on_action(cx.listener(Self::expand_message_editor))
             .p_2()
             .gap_2()
-            .when(!v2_empty_state, |this| {
-                this.border_t_1().border_color(cx.theme().colors().border)
-            })
+            .border_t_1()
+            .border_color(cx.theme().colors().border)
             .bg(editor_bg_color)
-            .when(v2_empty_state, |this| this.flex_1().size_full())
-            .when(editor_is_resized && !v2_empty_state, |this| {
-                this.justify_between()
-            })
-            .when(!v2_empty_state, |this| {
-                this.child(
-                    div()
-                        .id("message-editor-resize-handle")
-                        .debug_selector(|| {
-                            Self::message_editor_resize_handle_debug_selector(&self.id)
-                        })
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(MESSAGE_EDITOR_RESIZE_HANDLE_HEIGHT)
-                        .cursor_row_resize()
-                        .block_mouse_except_scroll()
-                        .on_drag(resize_handle_drag, |_, _, _, cx| {
-                            cx.stop_propagation();
-                            cx.new(|_| gpui::Empty)
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                                this.start_message_editor_resize(event, window, cx);
-                            }),
-                        )
-                        .on_mouse_up(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, _| {
-                                this.finish_message_editor_resize();
-                            }),
-                        )
-                        .on_mouse_up_out(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, _| {
-                                this.finish_message_editor_resize();
-                            }),
-                        )
-                        .occlude(),
-                )
-            })
+            .when(editor_is_resized, |this| this.justify_between())
+            .child(
+                div()
+                    .id("message-editor-resize-handle")
+                    .debug_selector(|| Self::message_editor_resize_handle_debug_selector(&self.id))
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(MESSAGE_EDITOR_RESIZE_HANDLE_HEIGHT)
+                    .cursor_row_resize()
+                    .block_mouse_except_scroll()
+                    .on_drag(resize_handle_drag, |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| gpui::Empty)
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            this.start_message_editor_resize(event, window, cx);
+                        }),
+                    )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.finish_message_editor_resize();
+                        }),
+                    )
+                    .on_mouse_up_out(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.finish_message_editor_resize();
+                        }),
+                    )
+                    .occlude(),
+            )
             .child(
                 v_flex()
                     .relative()
                     .size_full()
-                    .when(v2_empty_state, |this| this.flex_1())
-                    .when_some(
-                        self.message_editor_resize
-                            .manual_height
-                            .filter(|_| !v2_empty_state),
-                        |this, height| this.h(height).flex_none(),
-                    )
+                    .when_some(self.message_editor_resize.manual_height, |this, height| {
+                        this.h(height).flex_none()
+                    })
                     .pt_1()
                     .pr_2p5()
                     .child(self.message_editor.clone())
                     .child(message_editor_bounds_tracker)
-                    .when(!v2_empty_state, |this| {
-                        this.child(
-                            h_flex()
-                                .absolute()
-                                .top_0()
-                                .right_0()
-                                .opacity(0.5)
-                                .hover(|this| this.opacity(1.0))
-                                .child(
-                                    IconButton::new("toggle-height", expand_icon)
-                                        .icon_size(IconSize::Small)
-                                        .icon_color(Color::Muted)
-                                        .tooltip({
-                                            move |_window, cx| {
-                                                Tooltip::for_action_in(
-                                                    expand_tooltip,
-                                                    &ExpandMessageEditor,
-                                                    &focus_handle,
-                                                    cx,
-                                                )
-                                            }
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.expand_message_editor(
+                    .child(
+                        h_flex()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .opacity(0.5)
+                            .hover(|this| this.opacity(1.0))
+                            .child(
+                                IconButton::new("toggle-height", expand_icon)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .tooltip({
+                                        move |_window, cx| {
+                                            Tooltip::for_action_in(
+                                                expand_tooltip,
                                                 &ExpandMessageEditor,
-                                                window,
+                                                &focus_handle,
                                                 cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                    }),
+                                            )
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.expand_message_editor(
+                                            &ExpandMessageEditor,
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 h_flex()
@@ -8792,7 +8757,6 @@ impl ThreadView {
 impl Render for ThreadView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_messages = self.list_state.item_count() > 0;
-        let v2_empty_state = cx.has_flag::<AgentV2FeatureFlag>() && !has_messages;
         let thread_view = cx.entity().downgrade();
         let conversation_bounds_tracker = gpui::canvas(
             move |bounds, _window, cx| {
@@ -8810,7 +8774,8 @@ impl Render for ThreadView {
 
         let conversation_content = {
             let content = v_flex()
-                .when(!v2_empty_state, |this| this.flex_1().size_full())
+                .flex_1()
+                .size_full()
                 .when(self.session_restore_kind.is_partial_resume(), |this| {
                     this.child(Self::render_resume_notice(cx))
                 });
@@ -8820,8 +8785,6 @@ impl Render for ThreadView {
                     .child(self.render_entries(cx))
                     .vertical_scrollbar_for(&list_state, window, cx)
                     .into_any()
-            } else if v2_empty_state {
-                content.into_any()
             } else {
                 content.child(self.render_recent_history(cx)).into_any()
             }
@@ -8829,7 +8792,7 @@ impl Render for ThreadView {
 
         let conversation = v_flex()
             .relative()
-            .when(!v2_empty_state, |this| this.flex_1())
+            .flex_1()
             .child(conversation_content)
             .child(conversation_bounds_tracker);
 

@@ -3574,7 +3574,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_expand_message_editor_ignored_in_v2_empty_state(cx: &mut TestAppContext) {
+    async fn test_expand_message_editor_works_in_v2_empty_state(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
             cx.update_flags(true, vec!["agent-v2".to_string()]);
@@ -3583,13 +3583,16 @@ pub(crate) mod tests {
         let (thread_view, cx) = setup_thread_view(StubAgentServer::default_response(), cx).await;
 
         active_thread(&thread_view, cx).update_in(cx, |view, window, cx| {
+            view.message_editor_resize.conversation_height = Some(gpui::px(320.));
+            view.message_editor_resize.body_height = Some(gpui::px(180.));
             view.expand_message_editor(&ExpandMessageEditor, window, cx);
         });
 
         active_thread(&thread_view, cx).read_with(cx, |view, _cx| {
-            assert!(
-                view.manual_message_editor_height().is_none(),
-                "expand should not set a manual message editor height in the v2 empty state"
+            assert_eq!(
+                view.manual_message_editor_height(),
+                Some(gpui::px(340.)),
+                "expand should keep working in the v2 empty state"
             );
         });
     }
