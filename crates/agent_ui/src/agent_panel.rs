@@ -2898,6 +2898,10 @@ impl AgentPanel {
                             );
                         }
                     });
+                } else {
+                    panel.update(cx, |panel, cx| {
+                        panel.show_or_create_empty_draft(window, cx);
+                    });
                 }
                 panel
             })?;
@@ -7833,7 +7837,7 @@ mod tests {
             );
         });
 
-        // Workspace B should restore its own width and agent type, with no thread
+        // Workspace B should restore its own agent type and seed an empty draft.
         loaded_b.read_with(cx, |panel, cx| {
             assert_eq!(
                 panel.width,
@@ -7848,8 +7852,12 @@ mod tests {
                 "workspace B agent type should be restored"
             );
             assert!(
-                panel.active_connection_view(cx).is_none(),
-                "workspace B should have no active thread"
+                panel.active_conversation_view().is_some(),
+                "workspace B should show an empty draft"
+            );
+            assert!(
+                panel.active_thread_is_draft(cx),
+                "workspace B should seed a draft in an empty workspace"
             );
         });
     }
@@ -10856,6 +10864,7 @@ mod tests {
         )
         .await;
         fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
 
         let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
 
