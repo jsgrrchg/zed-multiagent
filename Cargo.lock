@@ -412,6 +412,7 @@ dependencies = [
  "util",
  "uuid",
  "vim_mode_setting",
+ "vim",
  "watch",
  "workspace",
  "zed_actions",
