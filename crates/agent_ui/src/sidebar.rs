@@ -119,6 +119,7 @@ struct WorktreeInfo {
     name: SharedString,
     full_path: SharedString,
     highlight_positions: Vec<usize>,
+    kind: ui::WorktreeKind,
 }
 
 #[derive(Clone)]
@@ -240,12 +241,19 @@ fn worktree_info_from_thread_paths(
         .filter_map(|path| {
             let canonical_path = project_groups.canonicalize_path(path);
             if canonical_path == path.as_path() {
-                None
+                let name = path.file_name()?.to_string_lossy().to_string();
+                Some(WorktreeInfo {
+                    name: SharedString::from(name),
+                    full_path: SharedString::from(path.display().to_string()),
+                    highlight_positions: Vec::new(),
+                    kind: ui::WorktreeKind::Main,
+                })
             } else {
                 Some(WorktreeInfo {
                     name: linked_worktree_short_name(canonical_path, path).unwrap_or_default(),
                     full_path: SharedString::from(path.display().to_string()),
                     highlight_positions: Vec::new(),
+                    kind: ui::WorktreeKind::Linked,
                 })
             }
         })
@@ -2022,6 +2030,7 @@ impl Sidebar {
                         name: worktree.name.clone(),
                         full_path: worktree.full_path.clone(),
                         highlight_positions: worktree.highlight_positions.clone(),
+                        kind: worktree.kind,
                     })
                     .collect(),
             )

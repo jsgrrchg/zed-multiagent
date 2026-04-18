@@ -11,11 +11,19 @@ pub enum AgentThreadStatus {
     Error,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorktreeKind {
+    #[default]
+    Main,
+    Linked,
+}
+
 #[derive(Clone)]
 pub struct ThreadItemWorktreeInfo {
     pub name: SharedString,
     pub full_path: SharedString,
     pub highlight_positions: Vec<usize>,
+    pub kind: WorktreeKind,
 }
 
 #[derive(IntoElement, RegisterComponent)]
@@ -137,6 +145,7 @@ impl ThreadItem {
             name: worktree.into(),
             full_path: SharedString::new_static(""),
             highlight_positions: Vec::new(),
+            kind: WorktreeKind::Linked,
         });
         self
     }
@@ -325,7 +334,10 @@ impl RenderOnce for ThreadItem {
         let removed_count = self.removed.unwrap_or(0);
         let diff_stat_id = self.id.clone();
         let has_project_name = self.project_name.is_some();
-        let has_worktree = !self.worktrees.is_empty();
+        let has_worktree = self
+            .worktrees
+            .iter()
+            .any(|worktree| worktree.kind == WorktreeKind::Linked);
         let has_timestamp = !self.timestamp.is_empty();
         let timestamp = self.timestamp;
 
@@ -388,6 +400,10 @@ impl RenderOnce for ThreadItem {
                 let mut worktree_chips: Vec<AnyElement> = Vec::new();
                 for worktree in self.worktrees {
                     if seen_names.contains(&worktree.name) {
+                        continue;
+                    }
+
+                    if worktree.kind == WorktreeKind::Main {
                         continue;
                     }
 
@@ -580,7 +596,12 @@ impl Component for ThreadItem {
                         ThreadItem::new("ti-4", "Add line numbers option to FileEditBlock")
                             .icon(IconName::AiClaude)
                             .timestamp("2w")
-                            .worktree("link-agent-panel"),
+                            .worktrees(vec![ThreadItemWorktreeInfo {
+                                name: "link-agent-panel".into(),
+                                full_path: "link-agent-panel".into(),
+                                highlight_positions: Vec::new(),
+                                kind: WorktreeKind::Linked,
+                            }]),
                     )
                     .into_any_element(),
             ),
@@ -607,11 +628,13 @@ impl Component for ThreadItem {
                                     name: "my-project".into(),
                                     full_path: "/tmp/my-project".into(),
                                     highlight_positions: Vec::new(),
+                                    kind: WorktreeKind::Main,
                                 },
                                 ThreadItemWorktreeInfo {
                                     name: "feature-branch".into(),
                                     full_path: "/tmp/feature-branch".into(),
                                     highlight_positions: Vec::new(),
+                                    kind: WorktreeKind::Linked,
                                 },
                             ])
                             .added(42)
@@ -704,6 +727,7 @@ impl Component for ThreadItem {
                                 name: "my-project-name".into(),
                                 full_path: "/tmp/my-project-name".into(),
                                 highlight_positions: vec![3, 4, 5, 6, 7, 8, 9, 10, 11],
+                                kind: WorktreeKind::Linked,
                             }]),
                     )
                     .into_any_element(),
