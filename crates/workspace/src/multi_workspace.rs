@@ -7,6 +7,7 @@ use gpui::{
 };
 use project::{DirectoryLister, DisableAiSettings, Project, ProjectGroupKey};
 use settings::Settings;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -46,6 +47,14 @@ pub enum MultiWorkspaceEvent {
     ActiveWorkspaceChanged,
     WorkspaceAdded(Entity<Workspace>),
     WorkspaceRemoved(EntityId),
+    WorktreePathAdded {
+        old_main_paths: PathList,
+        added_path: PathBuf,
+    },
+    WorktreePathRemoved {
+        old_main_paths: PathList,
+        removed_path: PathBuf,
+    },
 }
 
 pub trait Sidebar: Focusable + Render + Sized {
@@ -174,6 +183,7 @@ pub struct MultiWorkspace {
     database_id: Option<MultiWorkspaceId>,
     active_workspace: ActiveWorkspace,
     project_group_keys: Vec<ProjectGroupKey>,
+    workspace_group_keys: HashMap<EntityId, ProjectGroupKey>,
     sidebar: Option<Box<dyn SidebarHandle>>,
     sidebar_open: bool,
     pending_removal_tasks: Vec<Task<()>>,
@@ -222,6 +232,10 @@ impl MultiWorkspace {
             database_id: None,
             active_workspace: ActiveWorkspace::Persistent(0),
             project_group_keys: vec![workspace.read(cx).project_group_key(cx)],
+            workspace_group_keys: HashMap::from([(
+                workspace.entity_id(),
+                workspace.read(cx).project_group_key(cx),
+            )]),
             sidebar: None,
             sidebar_open: false,
             pending_removal_tasks: Vec::new(),
@@ -373,9 +387,11 @@ impl MultiWorkspace {
         cx.subscribe_in(&project, window, {
             let workspace = workspace.downgrade();
             move |this, _project, event, _window, cx| match event {
-                project::Event::WorktreeAdded(_) | project::Event::WorktreeRemoved(_) => {
+                project::Event::WorktreeAdded(_)
+                | project::Event::WorktreeRemoved(_)
+                | project::Event::WorktreeUpdatedRootRepoCommonDir(_) => {
                     if let Some(workspace) = workspace.upgrade() {
-                        this.add_project_group_key(workspace.read(cx).project_group_key(cx));
+                        this.handle_workspace_key_change(&workspace, cx);
                     }
                 }
                 _ => {}
@@ -399,6 +415,134 @@ impl MultiWorkspace {
             return;
         }
         self.project_group_keys.push(project_group_key);
+    }
+
+    pub(crate) fn set_workspace_group_key(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        project_group_key: ProjectGroupKey,
+    ) {
+        self.workspace_group_keys
+            .insert(workspace.entity_id(), project_group_key.clone());
+        self.add_project_group_key(project_group_key);
+    }
+
+    pub fn project_group_key_for_workspace(
+        &self,
+        workspace: &Entity<Workspace>,
+        cx: &App,
+    ) -> ProjectGroupKey {
+        self.workspace_group_keys
+            .get(&workspace.entity_id())
+            .cloned()
+            .unwrap_or_else(|| workspace.read(cx).project_group_key(cx))
+    }
+
+    fn remove_stale_project_group_keys(&mut self, _cx: &App) {
+        let workspace_keys: HashSet<ProjectGroupKey> =
+            self.workspace_group_keys.values().cloned().collect();
+        self.project_group_keys
+            .retain(|key| workspace_keys.contains(key));
+    }
+
+    fn handle_workspace_key_change(
+        &mut self,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_id = workspace.entity_id();
+        let old_key = self.project_group_key_for_workspace(workspace, cx);
+        let new_key = workspace.read(cx).project_group_key(cx);
+
+        if new_key.path_list().paths().is_empty() || old_key == new_key {
+            return;
+        }
+
+        self.set_workspace_group_key(workspace, new_key.clone());
+
+        let active_workspace = self.workspace().clone();
+        let changed_root_paths = workspace.read(cx).root_paths(cx);
+        let old_paths = old_key.path_list().paths();
+        let new_paths = new_key.path_list().paths();
+
+        let duplicate_workspaces: Vec<Entity<Workspace>> = self
+            .workspaces
+            .iter()
+            .filter(|ws| {
+                ws.entity_id() != workspace_id
+                    && self.project_group_key_for_workspace(ws, cx) == new_key
+                    && ws.read(cx).root_paths(cx) == changed_root_paths
+            })
+            .cloned()
+            .collect();
+
+        if duplicate_workspaces.contains(&active_workspace) {
+            self.detach_workspace(workspace, cx);
+            self.workspaces.retain(|w| w != workspace);
+        } else {
+            for duplicate in &duplicate_workspaces {
+                self.detach_workspace(duplicate, cx);
+                self.workspaces.retain(|w| w != duplicate);
+            }
+        }
+
+        let group_workspaces: Vec<Entity<Workspace>> = self
+            .workspaces
+            .iter()
+            .filter(|ws| {
+                ws.entity_id() != workspace_id
+                    && self.project_group_key_for_workspace(ws, cx) == old_key
+            })
+            .cloned()
+            .collect();
+
+        for group_workspace in &group_workspaces {
+            self.set_workspace_group_key(group_workspace, new_key.clone());
+
+            let project = group_workspace.read(cx).project().clone();
+
+            for added_path in new_paths.iter().filter(|p| !old_paths.contains(p)) {
+                project
+                    .update(cx, |project, cx| {
+                        project.find_or_create_worktree(added_path, true, cx)
+                    })
+                    .detach_and_log_err(cx);
+            }
+
+            for removed_path in old_paths.iter().filter(|p| !new_paths.contains(p)) {
+                project.update(cx, |project, cx| {
+                    project.remove_worktree_for_main_worktree_path(removed_path, cx);
+                });
+            }
+        }
+
+        let target = if self.workspaces.contains(&active_workspace) {
+            &active_workspace
+        } else {
+            workspace
+        };
+        if let Some(new_index) = self.workspaces.iter().position(|ws| ws == target) {
+            self.active_workspace = ActiveWorkspace::Persistent(new_index);
+        }
+
+        self.remove_stale_project_group_keys(cx);
+
+        let old_main_paths = old_key.path_list().clone();
+        for added_path in new_paths.iter().filter(|p| !old_paths.contains(p)) {
+            cx.emit(MultiWorkspaceEvent::WorktreePathAdded {
+                old_main_paths: old_main_paths.clone(),
+                added_path: added_path.clone(),
+            });
+        }
+        for removed_path in old_paths.iter().filter(|p| !new_paths.contains(p)) {
+            cx.emit(MultiWorkspaceEvent::WorktreePathRemoved {
+                old_main_paths: old_main_paths.clone(),
+                removed_path: removed_path.clone(),
+            });
+        }
+
+        self.serialize(cx);
+        cx.notify();
     }
 
     pub fn restore_project_group_keys(&mut self, keys: Vec<ProjectGroupKey>) {
@@ -427,7 +571,7 @@ impl MultiWorkspace {
             .map(|key| (key.clone(), Vec::new()))
             .collect::<Vec<_>>();
         for workspace in &self.workspaces {
-            let key = workspace.read(cx).project_group_key(cx);
+            let key = self.project_group_key_for_workspace(workspace, cx);
             if let Some((_, workspaces)) = groups.iter_mut().find(|(k, _)| k == &key) {
                 workspaces.push(workspace.clone());
             }
@@ -442,7 +586,7 @@ impl MultiWorkspace {
     ) -> impl Iterator<Item = &Entity<Workspace>> {
         self.workspaces
             .iter()
-            .filter(move |ws| ws.read(cx).project_group_key(cx) == *project_group_key)
+            .filter(move |ws| self.project_group_key_for_workspace(ws, cx) == *project_group_key)
     }
 
     pub fn remove_folder_from_project_group(
@@ -640,18 +784,17 @@ impl MultiWorkspace {
             cx.emit(MultiWorkspaceEvent::WorkspaceAdded(workspace.clone()));
         }
 
-        self.add_project_group_key(key);
+        self.set_workspace_group_key(&workspace, key);
         self.active_workspace = ActiveWorkspace::Persistent(0);
         self.sync_all_sidebar_focus_handles(cx);
 
         for previous_workspace in previous {
             if previous_workspace != workspace {
                 self.detach_workspace(&previous_workspace, cx);
-                cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(
-                    previous_workspace.entity_id(),
-                ));
             }
         }
+
+        self.remove_stale_project_group_keys(cx);
 
         cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
         cx.notify();
@@ -710,9 +853,10 @@ impl MultiWorkspace {
         for workspace in previous {
             if workspace != active {
                 self.detach_workspace(&workspace, cx);
-                cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
             }
         }
+
+        self.remove_stale_project_group_keys(cx);
 
         cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
         cx.notify();
@@ -739,7 +883,7 @@ impl MultiWorkspace {
                 workspace.set_multi_workspace(weak_self, cx);
             });
 
-            self.add_project_group_key(project_group_key);
+            self.set_workspace_group_key(&workspace, project_group_key);
             self.workspaces.push(workspace.clone());
             cx.emit(MultiWorkspaceEvent::WorkspaceAdded(workspace));
             cx.notify();
@@ -751,6 +895,9 @@ impl MultiWorkspace {
     /// removed or replaced. The DB row is preserved so the workspace still
     /// appears in the recent-projects list.
     fn detach_workspace(&mut self, workspace: &Entity<Workspace>, cx: &mut Context<Self>) {
+        self.workspace_group_keys.remove(&workspace.entity_id());
+        cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(workspace.entity_id()));
+
         workspace.update(cx, |workspace, _cx| {
             workspace.session_id.take();
             workspace._schedule_serialize_workspace.take();
@@ -1060,7 +1207,7 @@ impl MultiWorkspace {
         delete_from_persistence: bool,
     ) -> Option<Entity<Workspace>> {
         let workspace = self.workspaces.get(index)?.clone();
-        let old_key = workspace.read(cx).project_group_key(cx);
+        let old_key = self.project_group_key_for_workspace(&workspace, cx);
 
         let removed_workspace = if self.workspaces.len() <= 1 {
             let has_worktrees = workspace.read(cx).visible_worktrees(cx).next().is_some();
@@ -1069,7 +1216,6 @@ impl MultiWorkspace {
             }
 
             let old_workspace = workspace.clone();
-            let old_entity_id = old_workspace.entity_id();
             let app_state = old_workspace.read(cx).app_state().clone();
 
             let project = Project::local(
@@ -1095,10 +1241,12 @@ impl MultiWorkspace {
             new_workspace.update(cx, |workspace, cx| {
                 workspace.set_multi_workspace(weak_self, cx);
             });
+            self.set_workspace_group_key(
+                &new_workspace,
+                new_workspace.read(cx).project_group_key(cx),
+            );
 
             self.detach_workspace(&old_workspace, cx);
-
-            cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(old_entity_id));
             cx.emit(MultiWorkspaceEvent::WorkspaceAdded(new_workspace));
             cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
 
@@ -1115,10 +1263,6 @@ impl MultiWorkspace {
             }
 
             self.detach_workspace(&removed_workspace, cx);
-
-            cx.emit(MultiWorkspaceEvent::WorkspaceRemoved(
-                removed_workspace.entity_id(),
-            ));
             cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
 
             removed_workspace
@@ -1138,9 +1282,9 @@ impl MultiWorkspace {
         }
 
         if !self
-            .workspaces
-            .iter()
-            .any(|ws| ws.read(cx).project_group_key(cx) == old_key)
+            .workspace_group_keys
+            .values()
+            .any(|key| *key == old_key)
         {
             self.project_group_keys.retain(|k| k != &old_key);
         }
