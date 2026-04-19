@@ -3,7 +3,7 @@ use feature_flags::{AgentV2FeatureFlag, FeatureFlagAppExt};
 use gpui::{
     AnyElement, AnyView, App, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, ManagedView, MouseButton, PathPromptOptions, Pixels, Render, Subscription, Task,
-    Tiling, Window, WindowId, actions, deferred, px,
+    Tiling, WeakEntity, Window, WindowId, actions, deferred, px,
 };
 use project::{DirectoryLister, DisableAiSettings, Project, ProjectGroupKey};
 use settings::Settings;
@@ -184,6 +184,7 @@ pub struct MultiWorkspace {
     active_workspace: ActiveWorkspace,
     project_group_keys: Vec<ProjectGroupKey>,
     workspace_group_keys: HashMap<EntityId, ProjectGroupKey>,
+    last_active_workspace_by_group: HashMap<ProjectGroupKey, WeakEntity<Workspace>>,
     sidebar: Option<Box<dyn SidebarHandle>>,
     sidebar_open: bool,
     pending_removal_tasks: Vec<Task<()>>,
@@ -235,6 +236,10 @@ impl MultiWorkspace {
             workspace_group_keys: HashMap::from([(
                 workspace.entity_id(),
                 workspace.read(cx).project_group_key(cx),
+            )]),
+            last_active_workspace_by_group: HashMap::from([(
+                workspace.read(cx).project_group_key(cx),
+                workspace.downgrade(),
             )]),
             sidebar: None,
             sidebar_open: false,
@@ -438,11 +443,24 @@ impl MultiWorkspace {
             .unwrap_or_else(|| workspace.read(cx).project_group_key(cx))
     }
 
-    fn remove_stale_project_group_keys(&mut self, _cx: &App) {
+    fn remove_stale_project_group_keys(&mut self, cx: &App) {
         let workspace_keys: HashSet<ProjectGroupKey> =
             self.workspace_group_keys.values().cloned().collect();
         self.project_group_keys
             .retain(|key| workspace_keys.contains(key));
+        self.last_active_workspace_by_group
+            .retain(|key, workspace| {
+                workspace_keys.contains(key)
+                    && workspace.upgrade().is_some_and(|workspace| {
+                        self.project_group_key_for_workspace(&workspace, cx) == *key
+                    })
+            });
+    }
+
+    fn record_last_active_workspace_for_group(&mut self, workspace: &Entity<Workspace>, cx: &App) {
+        let key = self.project_group_key_for_workspace(workspace, cx);
+        self.last_active_workspace_by_group
+            .insert(key, workspace.downgrade());
     }
 
     fn handle_workspace_key_change(
@@ -579,6 +597,15 @@ impl MultiWorkspace {
         groups.into_iter()
     }
 
+    pub fn last_active_workspace_for_group(
+        &self,
+        key: &ProjectGroupKey,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        let workspace = self.last_active_workspace_by_group.get(key)?.upgrade()?;
+        (self.project_group_key_for_workspace(&workspace, cx) == *key).then_some(workspace)
+    }
+
     pub fn workspaces_for_project_group(
         &self,
         project_group_key: &ProjectGroupKey,
@@ -694,6 +721,7 @@ impl MultiWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.project_group_keys.retain(|k| k != key);
+        self.last_active_workspace_by_group.remove(key);
 
         let workspaces: Vec<_> = self
             .workspaces_for_project_group(key, cx)
@@ -815,6 +843,7 @@ impl MultiWorkspace {
 
         if !self.multi_workspace_enabled(cx) || !self.sidebar_open {
             self.set_single_workspace(workspace, window, cx);
+            self.record_last_active_workspace_for_group(self.workspace(), cx);
             self.serialize(cx);
             self.focus_active_workspace(window, cx);
             return;
@@ -823,6 +852,7 @@ impl MultiWorkspace {
         let index = self.insert_workspace(workspace, window, cx);
         let changed = self.active_workspace.persistent_index() != Some(index);
         self.active_workspace = ActiveWorkspace::Persistent(index);
+        self.record_last_active_workspace_for_group(self.workspace(), cx);
         if changed {
             cx.emit(MultiWorkspaceEvent::ActiveWorkspaceChanged);
             self.serialize(cx);
@@ -1357,6 +1387,7 @@ impl MultiWorkspace {
         }
 
         self.project_group_keys.retain(|k| k != key);
+        self.last_active_workspace_by_group.remove(key);
 
         let mut removed = Vec::new();
         for workspace in &workspaces {

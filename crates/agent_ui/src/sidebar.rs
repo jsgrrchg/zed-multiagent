@@ -1158,7 +1158,7 @@ impl Sidebar {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.selection = None;
                 if event.modifiers().platform {
-                    this.activate_workspace(workspace, window, cx);
+                    this.activate_or_open_workspace_for_group(&project_group_key, window, cx);
                 } else {
                     this.toggle_collapse(&path_list_for_toggle, window, cx);
                 }
@@ -1407,6 +1407,44 @@ impl Sidebar {
 
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.activate(workspace.clone(), window, cx);
+        });
+    }
+
+    fn activate_or_open_workspace_for_group(
+        &mut self,
+        project_group_key: &project::ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(multi_workspace) = self.multi_workspace.upgrade() else {
+            return;
+        };
+
+        let workspace = multi_workspace
+            .read(cx)
+            .last_active_workspace_for_group(project_group_key, cx)
+            .or_else(|| {
+                multi_workspace
+                    .read(cx)
+                    .workspaces_for_project_group(project_group_key, cx)
+                    .next()
+                    .cloned()
+            });
+
+        if let Some(workspace) = workspace {
+            self.activate_workspace(&workspace, window, cx);
+            return;
+        }
+
+        let paths = project_group_key
+            .path_list()
+            .ordered_paths()
+            .cloned()
+            .collect::<Vec<_>>();
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace
+                .open_project(paths, window, cx)
+                .detach_and_log_err(cx);
         });
     }
 
@@ -6330,6 +6368,116 @@ mod tests {
                 .iter()
                 .any(|entry| entry.contains("Worktree Thread")),
             "expected worktree thread to be visible in linked worktree workspace, got: {entries:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+
+        fs.insert_tree(
+            "/project-a",
+            serde_json::json!({
+                ".git": {
+                    "worktrees": {
+                        "feature-a": {
+                            "commondir": "../../",
+                            "HEAD": "ref: refs/heads/feature-a",
+                        },
+                    },
+                },
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            "/wt-feature-a",
+            serde_json::json!({
+                ".git": "gitdir: /project-a/.git/worktrees/feature-a",
+                "src": {},
+            }),
+        )
+        .await;
+        fs.insert_tree("/project-b", serde_json::json!({ "src": {} }))
+            .await;
+
+        fs.with_git_state(std::path::Path::new("/project-a/.git"), false, |state| {
+            state.worktrees.push(git::repository::Worktree {
+                path: std::path::PathBuf::from("/wt-feature-a"),
+                ref_name: "refs/heads/feature-a".into(),
+                sha: "abc".into(),
+                is_main: false,
+            });
+        })
+        .unwrap();
+
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+
+        let main_project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
+        let worktree_project_a =
+            project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
+        let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
+
+        main_project_a
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        worktree_project_a
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            MultiWorkspace::test_new(main_project_a.clone(), window, cx)
+        });
+        let sidebar = setup_sidebar(&multi_workspace, cx);
+
+        let main_workspace_a = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let worktree_workspace_a = multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.test_add_workspace(worktree_project_a.clone(), window, cx)
+        });
+        let workspace_b = multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.test_add_workspace(project_b.clone(), window, cx)
+        });
+
+        cx.run_until_parked();
+
+        multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.activate(worktree_workspace_a.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            worktree_workspace_a,
+            "linked worktree workspace should be active after step 1"
+        );
+
+        multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.activate(workspace_b.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            workspace_b,
+            "project-b workspace should be active after step 2"
+        );
+
+        let group_a_key =
+            main_workspace_a.read_with(cx, |workspace, cx| workspace.project_group_key(cx));
+        sidebar.update_in(cx, |sidebar, window, cx| {
+            sidebar.activate_or_open_workspace_for_group(&group_a_key, window, cx);
+        });
+        cx.run_until_parked();
+
+        let active_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        assert_eq!(
+            active_workspace, worktree_workspace_a,
+            "cmd-click on the project header should return to the last active linked worktree workspace"
+        );
+        assert_ne!(
+            active_workspace, main_workspace_a,
+            "cmd-click should not fall back to the main workspace when a linked worktree was last active"
         );
     }
 }
