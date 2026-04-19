@@ -384,6 +384,8 @@ dependencies = [
  "rand 0.9.2",
  "release_channel",
  "remote",
+ "remote_connection",
+ "remote_server",
  "reqwest_client",
  "rope",
  "rules_library",
@@ -398,6 +400,7 @@ dependencies = [
  "streaming_diff",
  "task",
  "telemetry",
+ "tempfile",
  "terminal",
  "terminal_view",
  "text",
@@ -411,8 +414,8 @@ dependencies = [
  "url",
  "util",
  "uuid",
- "vim_mode_setting",
  "vim",
+ "vim_mode_setting",
  "watch",
  "workspace",
  "zed_actions",
@@ -12807,7 +12810,6 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 name = "platform_title_bar"
 version = "0.1.0"
 dependencies = [
- "feature_flags",
  "gpui",
  "project",
  "settings",
@@ -15820,7 +15822,6 @@ dependencies = [
  "edit_prediction",
  "edit_prediction_ui",
  "editor",
- "feature_flags",
  "fs",
  "futures 0.3.31",
  "fuzzy",

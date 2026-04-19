@@ -253,7 +253,9 @@ impl AcpConnection {
         let mut child = builder.build_std_command(Some(path.clone()), &args);
         child.envs(env.clone());
         if let Some(cwd) = project.update(cx, |project, cx| {
-            project.is_local().then(|| project.default_agent_server_cwd(cx))
+            project
+                .is_local()
+                .then(|| project.default_agent_server_cwd(cx))
         }) {
             child.current_dir(cwd);
         }
@@ -2651,8 +2653,8 @@ mod tests {
         let server_name: SharedString = "test-agent".into();
         let method_id = acp::AuthMethodId::new("login");
         let methods = vec![acp::AuthMethod::Terminal(
-            acp::AuthMethodTerminal::new(method_id.clone(), "Login")
-                .meta(acp::Meta::from_iter([(
+            acp::AuthMethodTerminal::new(method_id.clone(), "Login").meta(acp::Meta::from_iter([
+                (
                     "terminal-auth".to_string(),
                     serde_json::json!({
                         "label": "legacy /auth",
@@ -2662,7 +2664,8 @@ mod tests {
                             "AUTH_MODE": "legacy",
                         },
                     }),
-                )])),
+                ),
+            ])),
         )];
 
         let task = resolve_terminal_auth_task(&command, &server_name, &method_id, &methods)
