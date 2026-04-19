@@ -33,6 +33,8 @@ actions!(
         PreviousWorkspaceInWindow,
         /// Moves the active workspace to a new window.
         MoveWorkspaceToNewWindow,
+        /// Moves the active project to a new window.
+        MoveProjectToNewWindow,
         /// Toggles the workspace switcher sidebar.
         ToggleWorkspaceSidebar,
         /// Moves focus to or from the workspace sidebar without closing it.
@@ -1256,6 +1258,46 @@ impl MultiWorkspace {
         });
     }
 
+    /// Serialize, close, then reopen the project in a new window.
+    /// This avoids leaving pending tasks attached to the old window.
+    pub fn open_project_group_in_new_window(
+        &mut self,
+        key: &ProjectGroupKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let paths: Vec<PathBuf> = key.path_list().ordered_paths().cloned().collect();
+        if paths.is_empty() {
+            return Task::ready(Ok(()));
+        }
+
+        let app_state = self.workspace().read(cx).app_state().clone();
+
+        let workspaces: Vec<_> = self
+            .workspaces_for_project_group(key, cx)
+            .cloned()
+            .collect();
+        let mut serialization_tasks = Vec::new();
+        for workspace in &workspaces {
+            serialization_tasks.push(workspace.update(cx, |workspace, inner_cx| {
+                workspace.flush_serialization(window, inner_cx)
+            }));
+        }
+
+        self.remove_project_group(key, window, cx);
+        let multi_workspace_serialization = self.flush_serialization();
+
+        cx.spawn(async move |_this, cx| {
+            futures::future::join_all(serialization_tasks).await;
+            multi_workspace_serialization.await;
+
+            cx.update(|cx| Workspace::new_local(paths, app_state, None, None, None, true, cx))
+                .await?;
+
+            Ok(())
+        })
+    }
+
     fn move_active_workspace_to_new_window(
         &mut self,
         _: &MoveWorkspaceToNewWindow,
@@ -1263,6 +1305,17 @@ impl MultiWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.move_workspace_to_new_window(self.active_workspace_index(), window, cx);
+    }
+
+    fn open_active_project_in_new_window(
+        &mut self,
+        _: &MoveProjectToNewWindow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self.workspace().read(cx).project_group_key(cx);
+        self.open_project_group_in_new_window(&key, window, cx)
+            .detach_and_log_err(cx);
     }
 
     pub fn open_project(
@@ -1388,6 +1441,9 @@ impl Render for MultiWorkspace {
                         },
                     ))
                     .on_action(cx.listener(Self::move_active_workspace_to_new_window))
+                    .when(self.project_group_keys().count() >= 2, |this| {
+                        this.on_action(cx.listener(Self::open_active_project_in_new_window))
+                    })
                 })
                 .when(
                     self.sidebar_open() && self.multi_workspace_enabled(cx),

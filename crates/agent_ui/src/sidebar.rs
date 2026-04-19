@@ -34,7 +34,7 @@ use ui::{
 use util::ResultExt as _;
 use util::path_list::PathList;
 use workspace::{
-    MoveWorkspaceToNewWindow, MultiWorkspace, MultiWorkspaceEvent, Sidebar as WorkspaceSidebar,
+    MoveProjectToNewWindow, MultiWorkspace, MultiWorkspaceEvent, Sidebar as WorkspaceSidebar,
     ToggleWorkspaceSidebar, Workspace, multi_workspace_enabled,
 };
 use zed_actions::editor::{MoveDown, MoveUp};
@@ -1030,9 +1030,9 @@ impl Sidebar {
             IconName::ChevronDown
         };
         let workspace_for_new_thread = workspace.clone();
-        let workspace_for_move = workspace.clone();
         let workspace_for_remove = workspace.clone();
         // let workspace_for_activate = workspace.clone();
+        let project_group_key = workspace.read(cx).project_group_key(cx);
 
         let path_list_for_toggle = path_list.clone();
         let path_list_for_collapse = path_list.clone();
@@ -1042,6 +1042,9 @@ impl Sidebar {
         let workspace_count = multi_workspace
             .as_ref()
             .map_or(0, |mw| mw.read(cx).workspaces().len());
+        let has_multiple_projects = multi_workspace
+            .as_ref()
+            .is_some_and(|mw| mw.read(cx).project_group_keys().count() >= 2);
         let is_active_workspace = self.focused_thread.is_none()
             && multi_workspace
                 .as_ref()
@@ -1114,32 +1117,42 @@ impl Sidebar {
             .end_hover_gradient_overlay(true)
             .end_hover_slot(
                 h_flex()
+                    .when(
+                        workspace_count > 1
+                            && has_multiple_projects
+                            && project_group_key.host().is_none(),
+                        |this| {
+                            let project_group_key = project_group_key.clone();
+                            this.child(
+                                IconButton::new(
+                                    SharedString::from(format!(
+                                        "{id_prefix}project-header-move-{ix}",
+                                    )),
+                                    IconName::ArrowUpRight,
+                                )
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .tooltip(|_, cx| {
+                                    Tooltip::for_action(
+                                        "Open Project in New Window",
+                                        &MoveProjectToNewWindow,
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.move_project_to_new_window(
+                                            &project_group_key,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .when(workspace_count > 1, |this| {
                         this.child(
-                            IconButton::new(
-                                SharedString::from(format!("{id_prefix}project-header-move-{ix}",)),
-                                IconName::ArrowUpRight,
-                            )
-                            .icon_size(IconSize::Small)
-                            .icon_color(Color::Muted)
-                            .tooltip(|_, cx| {
-                                Tooltip::for_action(
-                                    "Move to New Window",
-                                    &MoveWorkspaceToNewWindow,
-                                    cx,
-                                )
-                            })
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.move_workspace_to_new_window(
-                                        &workspace_for_move,
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
-                        )
-                        .child(
                             IconButton::new(
                                 SharedString::from(format!(
                                     "{id_prefix}project-header-remove-{ix}",
@@ -1398,9 +1411,9 @@ impl Sidebar {
         });
     }
 
-    fn move_workspace_to_new_window(
+    fn move_project_to_new_window(
         &mut self,
-        workspace: &Entity<Workspace>,
+        project_group_key: &project::ProjectGroupKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1409,14 +1422,9 @@ impl Sidebar {
         };
 
         multi_workspace.update(cx, |multi_workspace, cx| {
-            let Some(index) = multi_workspace
-                .workspaces()
-                .iter()
-                .position(|w| w == workspace)
-            else {
-                return;
-            };
-            multi_workspace.move_workspace_to_new_window(index, window, cx);
+            multi_workspace
+                .open_project_group_in_new_window(project_group_key, window, cx)
+                .detach_and_log_err(cx);
         });
     }
 
