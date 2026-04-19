@@ -14,8 +14,9 @@ use db::kvp::KEY_VALUE_STORE;
 use editor::Editor;
 use feature_flags::{AgentV2FeatureFlag, FeatureFlagViewExt as _};
 use gpui::{
-    Action as _, AnyElement, App, Context, Entity, FocusHandle, Focusable, KeyContext, ListState,
-    Pixels, Render, SharedString, WeakEntity, Window, WindowHandle, actions, list, prelude::*, px,
+    Action as _, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyContext,
+    ListState, Pixels, Render, SharedString, WeakEntity, Window, WindowHandle, actions, list,
+    prelude::*, px,
 };
 use menu::{
     Cancel, Confirm, SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious,
@@ -1063,7 +1064,7 @@ impl Sidebar {
         };
         let is_remote = workspace.read(cx).project().read(cx).is_via_remote_server();
 
-        ListItem::new(id)
+        let header = ListItem::new(id)
             .group_name(group_name)
             .toggle_state(is_active_workspace)
             .focused(is_selected)
@@ -1190,29 +1191,51 @@ impl Sidebar {
                             })),
                         )
                     })
-                    .when(has_threads, |this| {
-                        this.child(
-                            IconButton::new(ib_id, IconName::NewThread)
-                                .icon_size(IconSize::Small)
-                                .icon_color(Color::Muted)
-                                .tooltip(Tooltip::text("New Thread"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.selection = None;
-                                    this.create_new_thread(&workspace_for_new_thread, window, cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        IconButton::new(ib_id, IconName::NewThread)
+                            .icon_size(IconSize::Small)
+                            .icon_color(Color::Muted)
+                            .tooltip(Tooltip::text("New Thread"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.selection = None;
+                                this.create_new_thread(&workspace_for_new_thread, window, cx);
+                            })),
+                    ),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.selection = None;
-                this.toggle_collapse(&path_list_for_toggle, window, cx);
-            }))
-            // TODO: Decide if we really want the header to be activating different workspaces
-            // .on_click(cx.listener(move |this, _, window, cx| {
-            //     this.selection = None;
-            //     this.activate_workspace(&workspace_for_activate, window, cx);
-            // }))
-            .into_any_element()
+                if event.modifiers().platform {
+                    this.activate_workspace(workspace, window, cx);
+                } else {
+                    this.toggle_collapse(&path_list_for_toggle, window, cx);
+                }
+            }));
+
+        if !is_collapsed && !has_threads {
+            v_flex()
+                .w_full()
+                .child(header)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .px_2()
+                        .pb_2()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(IconName::Circle)
+                                .size(IconSize::XSmall)
+                                .color(Color::Placeholder),
+                        )
+                        .child(
+                            Label::new("No threads yet")
+                                .size(LabelSize::Small)
+                                .color(Color::Placeholder),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            header.into_any_element()
+        }
     }
 
     fn render_remote_project_icon(
@@ -2337,6 +2360,29 @@ impl Sidebar {
         })
     }
 
+    fn selected_group_workspace(&self) -> Option<Entity<Workspace>> {
+        let ix = self.selection?;
+        match self.contents.entries.get(ix) {
+            Some(ListEntry::ProjectHeader { workspace, .. }) => Some(workspace.clone()),
+            Some(ListEntry::NewThread { workspace, .. }) => Some(workspace.clone()),
+            Some(ListEntry::Thread(_)) | Some(ListEntry::ViewMore { .. }) => (0..ix)
+                .rev()
+                .find_map(|i| match self.contents.entries.get(i) {
+                    Some(ListEntry::ProjectHeader { workspace, .. }) => Some(workspace.clone()),
+                    _ => None,
+                }),
+            None => None,
+        }
+    }
+
+    fn on_new_thread(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(workspace) = self.selected_group_workspace() {
+            self.create_new_thread(&workspace, window, cx);
+        } else if let Some(workspace) = self.active_workspace(cx) {
+            self.create_new_thread(&workspace, window, cx);
+        }
+    }
+
     fn should_render_acp_import_onboarding(&self, cx: &App) -> bool {
         self.active_workspace(cx).is_some_and(|workspace| {
             workspace
@@ -2597,6 +2643,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::unfold_all))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(Self::focus_sidebar_filter))
+            .on_action(cx.listener(Self::on_new_thread))
             .font(ui_font)
             .size_full()
             .bg(cx.theme().colors().surface_background)
