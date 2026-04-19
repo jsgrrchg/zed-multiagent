@@ -20,7 +20,6 @@ use project::ExternalAgentServerName;
 use serde::{Deserialize, Serialize};
 use settings::{LanguageModelProviderSetting, LanguageModelSelection};
 
-use feature_flags::{AgentV2FeatureFlag, FeatureFlagAppExt as _};
 use zed_actions::agent::{
     ConflictContent, ReauthenticateAgent, ResolveConflictedFilesWithAgent,
     ResolveConflictsWithAgent, ReviewBranchDiff,
@@ -2815,13 +2814,11 @@ impl AgentPanel {
                             panel.selected_agent_type = agent_type;
                         }
                         if let Some(start_thread_in) = serialized_panel.start_thread_in {
-                            let is_worktree_flag_enabled =
-                                cx.has_flag::<AgentV2FeatureFlag>();
                             let is_valid = match &start_thread_in {
                                 StartThreadIn::LocalProject => true,
                                 StartThreadIn::NewWorktree => {
                                     let project = panel.project.read(cx);
-                                    is_worktree_flag_enabled && !project.is_via_collab()
+                                    !project.is_via_collab()
                                 }
                             };
                             if is_valid {
@@ -4264,10 +4261,6 @@ impl AgentPanel {
     }
 
     fn set_start_thread_in(&mut self, action: &StartThreadIn, cx: &mut Context<Self>) {
-        if matches!(action, StartThreadIn::NewWorktree) && !cx.has_flag::<AgentV2FeatureFlag>() {
-            return;
-        }
-
         let new_target = match *action {
             StartThreadIn::LocalProject => StartThreadIn::LocalProject,
             StartThreadIn::NewWorktree => {
@@ -5000,17 +4993,16 @@ impl AgentPanel {
 
             let fs = cx.update(|_, cx| <dyn Fs>::global(cx))?;
 
-            let created_paths = match Self::await_and_rollback_on_failure(creation_infos, fs, cx)
-                .await
-            {
-                Ok(paths) => paths,
-                Err(err) => {
-                    this.update_in(cx, |this, window, cx| {
-                        this.set_worktree_creation_error(format!("{err}").into(), window, cx);
-                    })?;
-                    return anyhow::Ok(());
-                }
-            };
+            let created_paths =
+                match Self::await_and_rollback_on_failure(creation_infos, fs, cx).await {
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        this.update_in(cx, |this, window, cx| {
+                            this.set_worktree_creation_error(format!("{err}").into(), window, cx);
+                        })?;
+                        return anyhow::Ok(());
+                    }
+                };
 
             let mut all_paths = created_paths;
             let has_non_git = !non_git_paths.is_empty();
@@ -6539,7 +6531,6 @@ impl AgentPanel {
         };
 
         let show_history_menu = self.has_history_for_selected_agent(cx);
-        let has_v2_flag = cx.has_flag::<AgentV2FeatureFlag>();
         let is_empty_state = !self.active_thread_has_messages(cx);
 
         let is_in_history_or_config = matches!(
@@ -6549,8 +6540,7 @@ impl AgentPanel {
 
         let is_text_thread = matches!(&self.active_view, ActiveView::TextThread { .. });
 
-        let use_v2_empty_toolbar =
-            has_v2_flag && is_empty_state && !is_in_history_or_config && !is_text_thread;
+        let use_v2_empty_toolbar = is_empty_state && !is_in_history_or_config && !is_text_thread;
 
         let is_sidebar_open = self
             .sidebar
@@ -7706,7 +7696,6 @@ mod tests {
     use assistant_text_thread::TextThreadStore;
     use chrono::{TimeZone as _, Utc};
     use editor::{Editor, MultiBufferOffset};
-    use feature_flags::FeatureFlagAppExt;
     use fs::FakeFs;
     use futures::future;
     use gpui::{App, SharedString, Task, TestAppContext, VisualTestContext};
@@ -7724,7 +7713,6 @@ mod tests {
     async fn test_active_thread_serialize_and_load_round_trip(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -8107,7 +8095,6 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             workspace::register_serializable_item::<AgentThreadItem>(cx);
@@ -8256,7 +8243,6 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
 
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             let slash_command_registry =
@@ -8712,7 +8698,6 @@ mod tests {
     async fn setup_panel(cx: &mut TestAppContext) -> (Entity<AgentPanel>, VisualTestContext) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -8994,7 +8979,6 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -9717,7 +9701,6 @@ mod tests {
     async fn test_workspace_agent_tab_consumes_same_pane_file_tab_drop(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -10313,7 +10296,6 @@ mod tests {
     async fn test_inline_review_persists_when_switching_tabs(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             workspace::register_project_item::<Editor>(cx);
@@ -10437,7 +10419,6 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             workspace::register_project_item::<Editor>(cx);
@@ -10569,7 +10550,6 @@ mod tests {
     ) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             workspace::register_project_item::<Editor>(cx);
@@ -10737,7 +10717,6 @@ mod tests {
     async fn test_thread_target_local_project(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -10847,7 +10826,6 @@ mod tests {
     async fn test_thread_target_serialization_round_trip(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
         });
@@ -10941,7 +10919,6 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
@@ -11490,7 +11467,6 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
@@ -11547,7 +11523,6 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
@@ -11644,7 +11619,6 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);
@@ -11703,7 +11677,6 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
             agent::ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             <dyn fs::Fs>::set_global(fs.clone(), cx);

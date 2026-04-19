@@ -12,7 +12,6 @@ use agent_settings::AgentSettings;
 use chrono::Utc;
 use db::kvp::KEY_VALUE_STORE;
 use editor::Editor;
-use feature_flags::{AgentV2FeatureFlag, FeatureFlagViewExt as _};
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Entity, FocusHandle, Focusable, KeyContext,
     ListState, Pixels, Render, SharedString, WeakEntity, Window, WindowHandle, actions, list,
@@ -351,11 +350,6 @@ impl Sidebar {
 
         let thread_store = ThreadStore::global(cx);
         cx.observe_in(&thread_store, window, |this, _, _window, cx| {
-            this.update_entries(cx);
-        })
-        .detach();
-
-        cx.observe_flag::<AgentV2FeatureFlag, _>(window, |_is_enabled, this, _window, cx| {
             this.update_entries(cx);
         })
         .detach();
@@ -2768,7 +2762,6 @@ mod tests {
     use agent::ThreadStore;
     use assistant_text_thread::TextThreadStore;
     use chrono::DateTime;
-    use feature_flags::FeatureFlagAppExt as _;
     use fs::FakeFs;
     use gpui::TestAppContext;
     use std::sync::Arc;
@@ -2777,7 +2770,6 @@ mod tests {
     fn init_test(cx: &mut TestAppContext) {
         crate::test_support::init_test(cx);
         cx.update(|cx| {
-            cx.update_flags(false, vec!["agent-v2".into()]);
             ThreadStore::init_global(cx);
             language_model::LanguageModelRegistry::test(cx);
             prompt_store::init(cx);

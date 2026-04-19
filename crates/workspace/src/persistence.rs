@@ -2426,7 +2426,6 @@ mod tests {
     async fn test_multi_workspace_serializes_on_add_and_remove(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
         use crate::persistence::read_multi_workspace_state;
-        use feature_flags::FeatureFlagAppExt;
         use gpui::AppContext as _;
         use project::Project;
 
@@ -2434,7 +2433,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -3974,7 +3972,6 @@ mod tests {
     #[gpui::test]
     async fn test_flush_serialization_completes_before_quit(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
 
         use project::Project;
 
@@ -3982,7 +3979,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4025,7 +4021,6 @@ mod tests {
     ) {
         use crate::multi_workspace::MultiWorkspace;
         use crate::persistence::read_multi_workspace_state;
-        use feature_flags::FeatureFlagAppExt;
 
         use project::Project;
 
@@ -4033,7 +4028,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4078,7 +4072,6 @@ mod tests {
     #[gpui::test]
     async fn test_create_workspace_individual_serialization(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
 
         use project::Project;
 
@@ -4086,7 +4079,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4128,7 +4120,6 @@ mod tests {
     #[gpui::test]
     async fn test_remove_workspace_deletes_db_row(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
         use gpui::AppContext as _;
         use project::Project;
 
@@ -4136,7 +4127,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4200,7 +4190,6 @@ mod tests {
     #[gpui::test]
     async fn test_remove_workspace_not_restored_as_zombie(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
         use gpui::AppContext as _;
         use project::Project;
 
@@ -4208,7 +4197,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4304,7 +4292,6 @@ mod tests {
     #[gpui::test]
     async fn test_pending_removal_tasks_drained_on_flush(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
         use gpui::AppContext as _;
         use project::Project;
 
@@ -4312,7 +4299,6 @@ mod tests {
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4391,14 +4377,12 @@ mod tests {
     #[gpui::test]
     async fn test_create_workspace_bounds_observer_uses_fresh_id(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
         use project::Project;
 
         crate::tests::init_test(cx);
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());
@@ -4452,14 +4436,12 @@ mod tests {
     #[gpui::test]
     async fn test_flush_serialization_writes_bounds(cx: &mut gpui::TestAppContext) {
         use crate::multi_workspace::MultiWorkspace;
-        use feature_flags::FeatureFlagAppExt;
         use project::Project;
 
         crate::tests::init_test(cx);
 
         cx.update(|cx| {
             cx.set_staff(true);
-            cx.update_flags(true, vec!["agent-v2".to_string()]);
         });
 
         let fs = fs::FakeFs::new(cx.executor());

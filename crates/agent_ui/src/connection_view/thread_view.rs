@@ -5,7 +5,7 @@ use std::ops::RangeInclusive;
 use acp_thread::{ContentBlock, PlanEntry};
 use cloud_api_types::{SubmitAgentThreadFeedbackBody, SubmitAgentThreadFeedbackCommentsBody};
 use editor::actions::OpenExcerpts;
-use feature_flags::AcpBetaFeatureFlag;
+use feature_flags::{AcpBetaFeatureFlag, AgentSharingFeatureFlag, FeatureFlagAppExt as _};
 
 use crate::StartThreadIn;
 use crate::agent_configuration::configure_context_server_modal::default_markdown_style;
@@ -6666,7 +6666,6 @@ impl ThreadView {
                                     .when(is_collapsible || failed_or_canceled, |this| {
                                         let diff_for_discard = if has_revealed_diff
                                             && is_cancelled_edit
-                                            && cx.has_flag::<AgentV2FeatureFlag>()
                                         {
                                             tool_call.diffs().next().cloned()
                                         } else {
