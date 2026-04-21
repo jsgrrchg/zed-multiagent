@@ -6,7 +6,7 @@
 
 Zed's built-in agent panel supports one conversation at a time. This fork removes that limitation, turning agent chats into first-class workspace citizens that can be tabbed, split, dragged, and persisted — just like files and terminals.
 
-Multiple agents (Claude, Codex, Gemini, or any ACP-compatible server) can run simultaneously, each in its own tab, with their inline diffs coexisting in the same editor.
+> **Note:** Zed is actively moving toward native parallel-agent support. This fork exists to explore that workflow ahead of time — and to argue that agents belong in workspace tabs, not confined to a side panel, while the official implementation matures.
 
 ## Key Changes
 
@@ -15,22 +15,21 @@ Multiple agents (Claude, Codex, Gemini, or any ACP-compatible server) can run si
 - Agent chats live as real workspace items (`AgentThreadItem` implements `workspace::Item`)
 - Full tab lifecycle: open, close, reorder, drag between panes, split views
 - Context menus: Close, Close Others, Close All, Rename
-- Keyboard navigation: `Ctrl+Tab` / `Ctrl+Shift+Tab` to cycle agent tabs
-- Persistent state: tabs, layout, active tab, and session metadata survive restarts
+- Persistent state: tabs, layout, active tab, pending review tab, and session metadata survive restarts
 
 ### Multi-Agent Inline Diffs
 
 - A global `AgentDiff` singleton tracks diffs from all open agents simultaneously
 - When multiple agents edit the same file, a **source selector** lets you pick which diff to view
 - Active agent gets display priority; background agents sorted by recency
-- Separate `UnifiedReviewProjection` subsystem merges hunks from multiple sources
+- Separate `UnifiedReviewProjection` subsystem merges hunks from multiple sources *(accuracy limited — see Known Issues)*
 
 ### Composer Routing
 
 - Configurable focus behavior: Auto / CurrentSurface / AgentPanel
 - Configurable fallback: RestoreLastActive / OpenPanel / NewThread / Noop
 - User-resizable composer
-- The composer always routes to the correct agent, even across split panes
+- The composer always routes to the correct agent, even when quoting selected lines across split panes
 
 ### Architecture at a Glance
 
@@ -54,10 +53,10 @@ After (this fork):
 | `agent_ui` | Heavy | PaneGroup tabs, AgentDiff singleton, composer routing, sidebar actions |
 | `multi_buffer` | Heavy | ReviewSourceId, UnifiedReviewProjection, DiffTransform::DeletedHunk |
 | `workspace` | Moderate | Tab indicators, pane navigation, per-window sidebar state |
-| `editor` | Moderate | Multi-source inline hunk controls rendering |
+| `editor` | Heavy | Multi-source inline hunk controls rendering |
 | `acp_thread` | Moderate | StatusChanged events, ThreadAttentionState |
 | `title_bar` | Minor | Window state sync, sidebar state observer |
-| `project` | Minor | Git branch ops, worktree helpers |
+| `project` | Moderate | Git branch ops, worktree helpers |
 
 ## Building
 
@@ -76,6 +75,8 @@ cargo test -p agent_ui
 cargo test -p multi_buffer
 cargo test -p editor
 cargo test -p workspace
+cargo test -p acp_thread
+cargo test -p project
 
 # Lint (always use this, not raw cargo clippy)
 ./script/clippy
@@ -86,9 +87,11 @@ cargo test -p workspace
 This fork tracks `zed-industries/zed` as `upstream` and syncs selectively:
 
 - **Bring in**: bug fixes, stability improvements, new APIs, small product features
-- **Skip**: changes that conflict with multi-tab architecture or open large maintenance surfaces, I'm trying my best to keep up with Zed pace. 
+- **Skip**: changes that conflict with multi-tab architecture or open large maintenance surfaces
 - **Resolve conflicts**: our changes win for new code; upstream wins for code we didn't modify
 - High-risk files during rebase: `agent_panel.rs`, `agent_diff.rs`, `connection_view.rs`
+
+Keeping pace with Zed's velocity is a best-effort commitment.
 
 ## Current Status
 
@@ -98,9 +101,9 @@ This fork tracks `zed-industries/zed` as `upstream` and syncs selectively:
 
 ### Implemented
 
-- Multiple simultaneous agent chats as workspace tabs with split capabilities, able to read and edit files at the same time on the same workspace.
+- Multiple simultaneous agent chats as workspace tabs, each able to read and edit files concurrently within the same workspace
 - Split pane support within agent panel
-- Multi-source inline diff with source selector, conflict-aware unified review, and per-agent source switching
+- Multi-source inline diff with source selector and per-agent source switching (see Known Issues for current accuracy limits)
 - Full persistence and restoration across sessions
 - Validation during restore so unavailable custom agent sessions are skipped instead of being blindly reopened
 - External agent restart controls
@@ -115,35 +118,28 @@ This fork tracks `zed-industries/zed` as `upstream` and syncs selectively:
 - Complete decoupling of ACP sessions from AgentPanel hosting
 - Zombie tab cleanup for dead connections beyond the current orphan/load-error cleanup
 - Tab state consistency hardening around pane ownership and rapid tab transitions
-- Restoring AI chat history functionality.
+- Restoring AI chat history functionality
 
 ## Roadmap
 
 ### Near-term
 
-- **Panel decoupling** — Finish the transition to workspace-owned chat sessions so `Pane` becomes the single source of truth and AgentPanel acts only as navigation/control UI
 - **Zombie tab cleanup** — Reactively remove tabs when their underlying connection dies, beyond the current cleanup for orphaned or permanently failed sessions
 - **Tab state hardening** — Eliminate remaining edge cases around rapid tab closes, focus restoration, and panel/workspace handoff
-- **Chat history restoration** — Bring back conversation history persistence so reopening a thread restores prior messages instead of starting from scratch
 
 ### Medium-term
 
 - **Agent sidebar cards** — Build on the current sidebar status/diff summaries with richer per-agent cards showing active/inactive state, pending reviewable changes, and a live preview when an agent is working
 - **Unified diff polish** — Improve inline decoration placement and other UX details in the multi-source review flow now that conflict-aware unified review is in place
-- **Tab overflow indicator** — Visual overflow control when more tabs are open than fit in the tab bar
-
-### Long-term / Exploratory
-
-- **Upstream parity** — Keep the fork up to date with `zed-industries/zed` as Zed evolves, minimizing divergence and integration friction
-- **Agent orchestration UI** — Higher-level view showing all running agents, their status, and what files each one is touching. 
 
 ## Known Issues
 
-- **No chat history support** — Previous conversations are not persisted or recoverable. Each agent tab starts fresh; closing a tab loses the conversation permanently.
+- **High memory usage** — RAM consumption spikes significantly when running 3+ agents across 3+ open projects simultaneously.
+- **Inaccurate multi-source inline review** — Diff rendering can be incorrect when multiple agents edit the same file. Use the context menu to manually switch between each thread's snapshot as a workaround.
 
 ## License
 
-Same as upstream Zed — see [LICENSE](./LICENSE).
+Same as upstream Zed — see [LICENSE-GPL](./LICENSE-GPL), [LICENSE-APACHE](./LICENSE-APACHE), and [LICENSE-AGPL](./LICENSE-AGPL).
 
 ## Acknowledgments
 
